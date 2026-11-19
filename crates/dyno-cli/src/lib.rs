@@ -255,8 +255,10 @@ enum Commands {
         /// per-app config generated from this JSON list, and a `DT_NEEDED`
         /// entry in app_process64 and bootanimation. A legacy `LD_PRELOAD`
         /// line in init.zygote64.rc is removed. The list's directory must
-        /// also contain `libspoof.so`. Requires `resign` or `--resign`.
-        #[arg(long, value_name = "JSON", requires = "resign")]
+        /// also contain `libspoof.so`. Requires `resign` or `--resign`
+        /// (checked by `validate_apply_resign_options`, so the bare keyword
+        /// works too).
+        #[arg(long, value_name = "JSON")]
         add_spoof: Option<PathBuf>,
 
         /// Apply an external `.dbp` patch to files inside the partition images
@@ -1499,6 +1501,30 @@ mod tests {
         let shortener = TextPathShortener::default();
         let text = "Fetch //cdn.example.com/a/b before continuing.";
         assert_eq!(shortener.shorten_text(text), text);
+    }
+
+    #[test]
+    fn cli_parses_apply_add_spoof_with_bare_resign_keyword() {
+        let cli = Cli::try_parse_from([
+            "dynobox",
+            "apply",
+            "--input",
+            "input",
+            "--key",
+            "testkey_rsa4096",
+            "--add-spoof=spoof.json",
+            "ota.zip",
+            "resign",
+        ])
+        .expect("apply should accept --add-spoof with the bare resign keyword");
+
+        assert!(matches!(
+            cli.command,
+            Commands::Apply {
+                add_spoof: Some(add_spoof),
+                ..
+            } if add_spoof == std::path::Path::new("spoof.json")
+        ));
     }
 
     #[test]
