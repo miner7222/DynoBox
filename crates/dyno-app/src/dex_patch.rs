@@ -3982,17 +3982,11 @@ fn absorb_slack(payload: Vec<u8>, budget: usize, extra_room: usize) -> Option<(V
 }
 
 fn read_u16_at(bytes: &[u8], off: usize) -> Result<u16> {
-    bytes
-        .get(off..off + 2)
-        .ok_or_else(|| anyhow!("zip header truncated at {off}"))
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    dynobox_core::bytes::u16_le(bytes, off).ok_or_else(|| anyhow!("zip header truncated at {off}"))
 }
 
 fn read_u32_at(bytes: &[u8], off: usize) -> Result<u32> {
-    bytes
-        .get(off..off + 4)
-        .ok_or_else(|| anyhow!("zip header truncated at {off}"))
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    dynobox_core::bytes::u32_le(bytes, off).ok_or_else(|| anyhow!("zip header truncated at {off}"))
 }
 
 const ZIP_DD_SIG: u32 = 0x08074b50;

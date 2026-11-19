@@ -36,6 +36,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use dynobox_core::bytes::{put_u16_le, put_u32_le, u16_le, u32_le};
 
 // ---------------------------------------------------------------------------
 // on-disk constants
@@ -147,26 +148,6 @@ fn validate_name(name: &str) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// little-endian helpers
-// ---------------------------------------------------------------------------
-
-fn le16(bytes: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([bytes[off], bytes[off + 1]])
-}
-
-fn le32(bytes: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
-}
-
-fn put16(bytes: &mut [u8], off: usize, value: u16) {
-    bytes[off..off + 2].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put32(bytes: &mut [u8], off: usize, value: u32) {
-    bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-// ---------------------------------------------------------------------------
 // crc16 (gdt_csum group-descriptor checksum, e2fsprogs variant)
 // ---------------------------------------------------------------------------
 
@@ -207,12 +188,12 @@ fn crc16(mut crc: u16, bytes: &[u8]) -> u16 {
 type Extent = (u32, u32, u64);
 
 fn inode_extents(inode: &[u8]) -> Result<Vec<Extent>> {
-    let magic = le16(inode, INODE_BLOCK);
+    let magic = u16_le(inode, INODE_BLOCK).context("inode extent header truncated")?;
     if magic != EXTENT_MAGIC {
         bail!("inode is not extent-based (magic 0x{magic:04x})");
     }
-    let entries = le16(inode, INODE_BLOCK + 2) as usize;
-    let depth = le16(inode, INODE_BLOCK + 6);
+    let entries = u16_le(inode, INODE_BLOCK + 2).context("inode extent header truncated")? as usize;
+    let depth = u16_le(inode, INODE_BLOCK + 6).context("inode extent header truncated")?;
     if depth != 0 {
         bail!("inode uses an extent index tree (depth {depth}); unsupported");
     }
@@ -222,9 +203,11 @@ fn inode_extents(inode: &[u8]) -> Result<Vec<Extent>> {
     let mut out = Vec::with_capacity(entries);
     for index in 0..entries {
         let off = INODE_BLOCK + EXTENT_HEADER_LEN + EXTENT_ENTRY_LEN * index;
-        let logical = le32(inode, off);
-        let length = le16(inode, off + 4) & 0x7FFF;
-        let start = (u64::from(le16(inode, off + 6)) << 32) | u64::from(le32(inode, off + 8));
+        let logical = u32_le(inode, off).context("inode extent entry truncated")?;
+        let length = u16_le(inode, off + 4).context("inode extent entry truncated")? & 0x7FFF;
+        let start = (u64::from(u16_le(inode, off + 6).context("inode extent entry truncated")?)
+            << 32)
+            | u64::from(u32_le(inode, off + 8).context("inode extent entry truncated")?);
         out.push((logical, u32::from(length), start));
     }
     Ok(out)
@@ -235,20 +218,25 @@ fn set_inode_extents(inode: &mut [u8], extents: &[Extent]) -> Result<()> {
         bail!("cannot encode {} extents inline", extents.len());
     }
     inode[INODE_BLOCK..INODE_BLOCK + 60].fill(0);
-    put16(inode, INODE_BLOCK, EXTENT_MAGIC);
-    put16(inode, INODE_BLOCK + 2, extents.len() as u16);
-    put16(inode, INODE_BLOCK + 4, EXTENT_INLINE_MAX as u16);
-    put16(inode, INODE_BLOCK + 6, 0);
+    put_u16_le(inode, INODE_BLOCK, EXTENT_MAGIC).context("inode extent header out of range")?;
+    put_u16_le(inode, INODE_BLOCK + 2, extents.len() as u16)
+        .context("inode extent header out of range")?;
+    put_u16_le(inode, INODE_BLOCK + 4, EXTENT_INLINE_MAX as u16)
+        .context("inode extent header out of range")?;
+    put_u16_le(inode, INODE_BLOCK + 6, 0).context("inode extent header out of range")?;
     for (index, (logical, length, start)) in extents.iter().enumerate() {
         let off = INODE_BLOCK + EXTENT_HEADER_LEN + EXTENT_ENTRY_LEN * index;
-        put32(inode, off, *logical);
-        put16(
+        put_u32_le(inode, off, *logical).context("inode extent entry out of range")?;
+        put_u16_le(
             inode,
             off + 4,
             u16::try_from(*length).context("extent length overflow")?,
-        );
-        put16(inode, off + 6, ((*start >> 32) & 0xFFFF) as u16);
-        put32(inode, off + 8, (*start & 0xFFFF_FFFF) as u32);
+        )
+        .context("inode extent entry out of range")?;
+        put_u16_le(inode, off + 6, ((*start >> 32) & 0xFFFF) as u16)
+            .context("inode extent entry out of range")?;
+        put_u32_le(inode, off + 8, (*start & 0xFFFF_FFFF) as u32)
+            .context("inode extent entry out of range")?;
     }
     Ok(())
 }
@@ -269,8 +257,9 @@ fn parse_dirents(data: &[u8], block_size: usize) -> Vec<Dirent> {
         let block_end = (block_start + block_size).min(data.len());
         let mut off = block_start;
         while off + DIRENT_HEADER <= block_end {
-            let inode = le32(data, off);
-            let rec_len = le16(data, off + 4);
+            let (Some(inode), Some(rec_len)) = (u32_le(data, off), u16_le(data, off + 4)) else {
+                break;
+            };
             let name_len = data[off + 6] as usize;
             if rec_len < DIRENT_HEADER as u16 || off + rec_len as usize > block_end {
                 break;
@@ -297,8 +286,8 @@ fn dirent_nominal_len(name_len: usize) -> u16 {
 
 fn encode_dirent(name: &[u8], inode: u32, rec_len: u16, file_type: u8) -> Vec<u8> {
     let mut buf = vec![0u8; rec_len as usize];
-    put32(&mut buf, 0, inode);
-    put16(&mut buf, 4, rec_len);
+    put_u32_le(&mut buf, 0, inode).expect("dirent buffer holds the 8-byte header");
+    put_u16_le(&mut buf, 4, rec_len).expect("dirent buffer holds the 8-byte header");
     buf[6] = name.len() as u8;
     buf[7] = file_type;
     buf[DIRENT_HEADER..DIRENT_HEADER + name.len()].copy_from_slice(name);
@@ -394,23 +383,28 @@ impl Layout {
         let mut superblock = vec![0u8; EXT4_SUPERBLOCK_SIZE];
         file.seek(SeekFrom::Start(EXT4_SUPERBLOCK_OFFSET))?;
         file.read_exact(&mut superblock)?;
-        if le16(&superblock, 0x38) != EXT4_SUPERBLOCK_MAGIC {
+        if u16_le(&superblock, 0x38).context("ext4 superblock truncated")? != EXT4_SUPERBLOCK_MAGIC
+        {
             bail!("{} is not an ext4 image", path.display());
         }
         let block_size = 1024usize
-            .checked_shl(le32(&superblock, 0x18))
+            .checked_shl(u32_le(&superblock, 0x18).context("ext4 superblock truncated")?)
             .context("invalid ext4 block size")?;
-        let inode_size = usize::from(le16(&superblock, 0x58)).max(INODE_GOOD_OLD_SIZE);
-        let first_data_block = u64::from(le32(&superblock, 0x14));
-        let blocks_per_group = le32(&superblock, 0x20);
-        let inodes_per_group = le32(&superblock, 0x28);
-        let blocks_count = u64::from(le32(&superblock, 0x04));
-        let inodes_count = le32(&superblock, 0x00);
-        let incompat = le32(&superblock, 0x60);
-        let ro_compat = le32(&superblock, 0x64);
+        let inode_size =
+            usize::from(u16_le(&superblock, 0x58).context("ext4 superblock truncated")?)
+                .max(INODE_GOOD_OLD_SIZE);
+        let first_data_block =
+            u64::from(u32_le(&superblock, 0x14).context("ext4 superblock truncated")?);
+        let blocks_per_group = u32_le(&superblock, 0x20).context("ext4 superblock truncated")?;
+        let inodes_per_group = u32_le(&superblock, 0x28).context("ext4 superblock truncated")?;
+        let blocks_count =
+            u64::from(u32_le(&superblock, 0x04).context("ext4 superblock truncated")?);
+        let inodes_count = u32_le(&superblock, 0x00).context("ext4 superblock truncated")?;
+        let incompat = u32_le(&superblock, 0x60).context("ext4 superblock truncated")?;
+        let ro_compat = u32_le(&superblock, 0x64).context("ext4 superblock truncated")?;
         let has_64bit = incompat & INCOMPAT_64BIT != 0;
         let desc_size = if has_64bit {
-            usize::from(le16(&superblock, 0xFE)).max(64)
+            usize::from(u16_le(&superblock, 0xFE).context("ext4 superblock truncated")?).max(64)
         } else {
             32
         };
@@ -441,7 +435,9 @@ impl Layout {
             uuid,
             incompat,
             ro_compat,
-            first_ino: le32(&superblock, 0x54).max(11),
+            first_ino: u32_le(&superblock, 0x54)
+                .context("ext4 superblock truncated")?
+                .max(11),
             has_64bit,
             gds,
             gd_table_off,
@@ -474,7 +470,8 @@ impl Layout {
     }
 
     fn gd_u32(&self, group: u32, off: usize) -> u32 {
-        le32(&self.gds, group as usize * self.desc_size + off)
+        u32_le(&self.gds, group as usize * self.desc_size + off)
+            .expect("group descriptor table covers every group's descriptor")
     }
 
     fn gd_ptr(&self, group: u32, lo_off: usize, hi_off: usize) -> u64 {
@@ -666,8 +663,8 @@ impl Layout {
     /// Full contents of a depth-0 extent file/directory, truncated to i_size.
     fn read_inode_data(&mut self, inode: u32) -> Result<Vec<u8>> {
         let raw = self.read_inode(inode)?;
-        let size =
-            u64::from(le32(&raw, INODE_SIZE_LO)) | (u64::from(le32(&raw, INODE_SIZE_HI)) << 32);
+        let size = u64::from(u32_le(&raw, INODE_SIZE_LO).context("inode record truncated")?)
+            | (u64::from(u32_le(&raw, INODE_SIZE_HI).context("inode record truncated")?) << 32);
         let mut out = Vec::new();
         for (_, length, start) in inode_extents(&raw)? {
             for block in start..start + u64::from(length) {
@@ -682,14 +679,17 @@ impl Layout {
     /// it must carry its xattrs inline (the SELinux label lives in the
     /// `system.data`/`security.selinux` ibody area) and none externally.
     fn validate_inode_template(&self, raw: &[u8]) -> Result<usize> {
-        let extra_isize = usize::from(le16(raw, INODE_EXTRA_ISIZE));
+        let extra_isize =
+            usize::from(u16_le(raw, INODE_EXTRA_ISIZE).context("inode record truncated")?);
         if extra_isize == 0 || INODE_GOOD_OLD_SIZE + extra_isize + 4 > self.inode_size {
             bail!("template inode has no inline xattr area; unsupported");
         }
-        if le32(raw, INODE_GOOD_OLD_SIZE + extra_isize) != XATTR_IBODY_MAGIC {
+        if u32_le(raw, INODE_GOOD_OLD_SIZE + extra_isize).context("inode record truncated")?
+            != XATTR_IBODY_MAGIC
+        {
             bail!("template inode has no inline xattr block; unsupported");
         }
-        if le32(raw, INODE_FILE_ACL_LO) != 0 {
+        if u32_le(raw, INODE_FILE_ACL_LO).context("inode record truncated")? != 0 {
             bail!("template inode stores xattrs externally; unsupported");
         }
         Ok(extra_isize)
@@ -767,17 +767,21 @@ impl Layout {
                     bail!("`{dir}` exists in the image but is not a directory");
                 }
                 let raw = self.read_inode(hit.inode)?;
-                if le16(&raw, INODE_MODE) & S_IFMT != S_IFDIR {
+                if u16_le(&raw, INODE_MODE).context("inode record truncated")? & S_IFMT != S_IFDIR {
                     bail!("`{dir}` exists in the image but is not a directory");
                 }
-                if le32(&raw, INODE_FLAGS) & EXT4_INDEX_FL != 0 {
+                if u32_le(&raw, INODE_FLAGS).context("inode record truncated")? & EXT4_INDEX_FL != 0
+                {
                     bail!("directory `{dir}` is htree-indexed; unsupported for --add-overlay");
                 }
                 let data = self.read_inode_data(hit.inode)?;
                 (Some(hit.inode), parse_dirents(&data, block_size))
             }
             None => {
-                if le32(&parent_raw, INODE_FLAGS) & EXT4_INDEX_FL != 0 {
+                if u32_le(&parent_raw, INODE_FLAGS).context("inode record truncated")?
+                    & EXT4_INDEX_FL
+                    != 0
+                {
                     bail!(
                         "parent directory of `{dir}` is htree-indexed; unsupported for --add-overlay"
                     );
@@ -880,26 +884,33 @@ impl Layout {
             self.write_at(start * block_size as u64, &data)?;
 
             let mut new_inode = template.clone();
-            put16(&mut new_inode, INODE_MODE, S_IFREG | 0o644);
-            put32(
+            put_u16_le(&mut new_inode, INODE_MODE, S_IFREG | 0o644)
+                .context("new inode record too small")?;
+            put_u32_le(
                 &mut new_inode,
                 INODE_SIZE_LO,
                 (file.bytes.len() & 0xFFFF_FFFF) as u32,
-            );
-            put32(
+            )
+            .context("new inode record too small")?;
+            put_u32_le(
                 &mut new_inode,
                 INODE_SIZE_HI,
                 (file.bytes.len() >> 32) as u32,
-            );
-            put32(
+            )
+            .context("new inode record too small")?;
+            put_u32_le(
                 &mut new_inode,
                 INODE_BLOCKS_LO,
                 blocks * (block_size as u32 / 512),
-            );
-            put32(&mut new_inode, INODE_FLAGS, EXT4_EXTENTS_FL);
-            put16(&mut new_inode, INODE_LINKS, 1);
-            put32(&mut new_inode, INODE_FILE_ACL_LO, 0);
-            put16(&mut new_inode, INODE_EXTRA_ISIZE, extra_isize as u16);
+            )
+            .context("new inode record too small")?;
+            put_u32_le(&mut new_inode, INODE_FLAGS, EXT4_EXTENTS_FL)
+                .context("new inode record too small")?;
+            put_u16_le(&mut new_inode, INODE_LINKS, 1).context("new inode record too small")?;
+            put_u32_le(&mut new_inode, INODE_FILE_ACL_LO, 0)
+                .context("new inode record too small")?;
+            put_u16_le(&mut new_inode, INODE_EXTRA_ISIZE, extra_isize as u16)
+                .context("new inode record too small")?;
             set_inode_extents(&mut new_inode, &[(0, blocks, start)])?;
             self.write_inode(inode, &new_inode)?;
 
@@ -942,14 +953,17 @@ impl Layout {
         self.write_block(block, &data)?;
 
         let mut raw = self.read_inode(parent_inode)?;
-        let permissions = le16(&raw, INODE_MODE) & 0o7777;
-        put16(&mut raw, INODE_MODE, S_IFDIR | permissions);
-        put32(&mut raw, INODE_SIZE_LO, block_size as u32);
-        put32(&mut raw, INODE_SIZE_HI, 0);
-        put32(&mut raw, INODE_BLOCKS_LO, (block_size / 512) as u32);
-        put32(&mut raw, INODE_FLAGS, EXT4_EXTENTS_FL);
-        put16(&mut raw, INODE_LINKS, 2);
-        put32(&mut raw, INODE_FILE_ACL_LO, 0);
+        let permissions = u16_le(&raw, INODE_MODE).context("directory inode truncated")? & 0o7777;
+        put_u16_le(&mut raw, INODE_MODE, S_IFDIR | permissions)
+            .context("directory inode truncated")?;
+        put_u32_le(&mut raw, INODE_SIZE_LO, block_size as u32)
+            .context("directory inode truncated")?;
+        put_u32_le(&mut raw, INODE_SIZE_HI, 0).context("directory inode truncated")?;
+        put_u32_le(&mut raw, INODE_BLOCKS_LO, (block_size / 512) as u32)
+            .context("directory inode truncated")?;
+        put_u32_le(&mut raw, INODE_FLAGS, EXT4_EXTENTS_FL).context("directory inode truncated")?;
+        put_u16_le(&mut raw, INODE_LINKS, 2).context("directory inode truncated")?;
+        put_u32_le(&mut raw, INODE_FILE_ACL_LO, 0).context("directory inode truncated")?;
         set_inode_extents(&mut raw, &[(0, 1, block)])?;
         self.write_inode(inode, &raw)?;
 
@@ -959,8 +973,10 @@ impl Layout {
             alloc,
         )?;
         let mut parent_raw = self.read_inode(parent_inode)?;
-        let links = le16(&parent_raw, INODE_LINKS).saturating_add(1);
-        put16(&mut parent_raw, INODE_LINKS, links);
+        let links = u16_le(&parent_raw, INODE_LINKS)
+            .context("directory inode truncated")?
+            .saturating_add(1);
+        put_u16_le(&mut parent_raw, INODE_LINKS, links).context("directory inode truncated")?;
         self.write_inode(parent_inode, &parent_raw)?;
 
         let group = (inode - 1) / self.inodes_per_group;
@@ -982,12 +998,12 @@ impl Layout {
         }
         let block_size = self.block_size;
         let raw = self.read_inode(dir_inode)?;
-        if le32(&raw, INODE_FLAGS) & EXT4_INDEX_FL != 0 {
+        if u32_le(&raw, INODE_FLAGS).context("directory inode truncated")? & EXT4_INDEX_FL != 0 {
             bail!("directory is htree-indexed; unsupported for --add-overlay");
         }
         let extents = inode_extents(&raw)?;
-        let size =
-            u64::from(le32(&raw, INODE_SIZE_LO)) | (u64::from(le32(&raw, INODE_SIZE_HI)) << 32);
+        let size = u64::from(u32_le(&raw, INODE_SIZE_LO).context("directory inode truncated")?)
+            | (u64::from(u32_le(&raw, INODE_SIZE_HI).context("directory inode truncated")?) << 32);
         let data = self.read_inode_data(dir_inode)?;
         let dirents = parse_dirents(&data, block_size);
         let need: usize = entries
@@ -999,11 +1015,12 @@ impl Layout {
         if need <= spare {
             let last = dirents.last().context("directory has no entries")?;
             let mut data = data.clone();
-            put16(
+            put_u16_le(
                 &mut data,
                 last.offset + 4,
                 dirent_nominal_len(last.name.len()),
-            );
+            )
+            .context("directory block truncated")?;
             let mut cursor = last.offset + usize::from(last.rec_len) - spare;
             let mut consumed = 0usize;
             for (index, (name, inode, file_type)) in entries.iter().enumerate() {
@@ -1053,8 +1070,9 @@ impl Layout {
             let mut block = pending[cursor..cursor + take].to_vec();
             block.resize(block_size, 0);
             // trailing free record covering the rest of the block
-            put32(&mut block, take, 0);
-            put16(&mut block, take + 4, (block_size - take) as u16);
+            put_u32_le(&mut block, take, 0).context("directory block truncated")?;
+            put_u16_le(&mut block, take + 4, (block_size - take) as u16)
+                .context("directory block truncated")?;
             let target = self.take_blocks(alloc, 1)?;
             self.write_block(target, &block)?;
             new_extents.push((logical as u32, 1, target));
@@ -1063,13 +1081,17 @@ impl Layout {
         }
         let new_size = size + grow_blocks * block_size as u64;
         let mut new_raw = raw.clone();
-        put32(&mut new_raw, INODE_SIZE_LO, (new_size & 0xFFFF_FFFF) as u32);
-        put32(&mut new_raw, INODE_SIZE_HI, (new_size >> 32) as u32);
-        put32(
+        put_u32_le(&mut new_raw, INODE_SIZE_LO, (new_size & 0xFFFF_FFFF) as u32)
+            .context("directory inode truncated")?;
+        put_u32_le(&mut new_raw, INODE_SIZE_HI, (new_size >> 32) as u32)
+            .context("directory inode truncated")?;
+        put_u32_le(
             &mut new_raw,
             INODE_BLOCKS_LO,
-            le32(&raw, INODE_BLOCKS_LO) + grow_blocks as u32 * (block_size as u32 / 512),
-        );
+            u32_le(&raw, INODE_BLOCKS_LO).context("directory inode truncated")?
+                + grow_blocks as u32 * (block_size as u32 / 512),
+        )
+        .context("directory inode truncated")?;
         set_inode_extents(&mut new_raw, &new_extents)?;
         self.write_inode(dir_inode, &new_raw)?;
         Ok(())
@@ -1150,30 +1172,38 @@ impl Layout {
         self.write_gd_table()?;
 
         // Superblock free counters (no superblock checksum without metadata_csum).
-        let free_blocks = u64::from(le32(&self.superblock, 0x0C))
-            | if self.has_64bit {
-                u64::from(le32(&self.superblock, 0x158)) << 32
-            } else {
-                0
-            };
-        let free_inodes = u64::from(le32(&self.superblock, 0x10));
+        let free_blocks = u64::from(
+            u32_le(&self.superblock, 0x0C).context("superblock free counters truncated")?,
+        ) | if self.has_64bit {
+            u64::from(
+                u32_le(&self.superblock, 0x158).context("superblock free counters truncated")?,
+            ) << 32
+        } else {
+            0
+        };
+        let free_inodes = u64::from(
+            u32_le(&self.superblock, 0x10).context("superblock free counters truncated")?,
+        );
         let allocated_blocks: u64 = alloc.group_blocks.values().sum();
         let allocated_inodes: u64 = alloc.group_inodes.values().sum();
         let free_blocks = free_blocks.saturating_sub(allocated_blocks);
         let free_inodes = free_inodes.saturating_sub(allocated_inodes);
-        put32(
+        put_u32_le(
             &mut self.superblock,
             0x0C,
             (free_blocks & 0xFFFF_FFFF) as u32,
-        );
+        )
+        .context("superblock free counters truncated")?;
         if self.has_64bit {
-            put32(&mut self.superblock, 0x158, (free_blocks >> 32) as u32);
+            put_u32_le(&mut self.superblock, 0x158, (free_blocks >> 32) as u32)
+                .context("superblock free counters truncated")?;
         }
-        put32(
+        put_u32_le(
             &mut self.superblock,
             0x10,
             (free_inodes & 0xFFFF_FFFF) as u32,
-        );
+        )
+        .context("superblock free counters truncated")?;
         let superblock = self.superblock.clone();
         self.write_at(EXT4_SUPERBLOCK_OFFSET, &superblock)?;
         self.file.flush()?;

@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use dynobox_core::bytes::{u32_le, u64_le};
 use dynobox_core::error::{DynoError, Result};
 use dynobox_xml::PartitionRecord;
 
@@ -9,19 +10,8 @@ use crate::metadata::*;
 
 const HEADER_SCAN_SIZE: usize = 64 * 1024;
 
-// Fixed-width integer reads. Callers validate the surrounding range first,
-// so an out-of-range offset is a bug and panics like any slice index.
-
-fn le_u32(data: &[u8], offset: usize) -> u32 {
-    let mut bytes = [0u8; 4];
-    bytes.copy_from_slice(&data[offset..offset + 4]);
-    u32::from_le_bytes(bytes)
-}
-
-fn le_u64(data: &[u8], offset: usize) -> u64 {
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&data[offset..offset + 8]);
-    u64::from_le_bytes(bytes)
+fn truncated(what: &str) -> DynoError {
+    DynoError::Tool(format!("{what} truncated"))
 }
 
 fn read_header_region(path: &Path) -> Result<Vec<u8>> {
@@ -35,7 +25,7 @@ fn read_header_region(path: &Path) -> Result<Vec<u8>> {
 fn find_geometry_offset(data: &[u8]) -> Result<usize> {
     for &offset in &[0x1000, 0x2000, 0] {
         if data.len() >= offset + 52 {
-            let magic = le_u32(data, offset);
+            let magic = u32_le(data, offset).ok_or_else(|| truncated("super geometry"))?;
             if magic == LP_METADATA_GEOMETRY_MAGIC {
                 return Ok(offset);
             }
@@ -74,14 +64,16 @@ fn parse_geometry(data: &[u8]) -> Result<SuperGeometry> {
         ));
     }
 
-    let magic = le_u32(data, offset);
+    let magic = u32_le(data, offset).ok_or_else(|| truncated("super geometry"))?;
     if magic != LP_METADATA_GEOMETRY_MAGIC {
         return Err(DynoError::Tool("Invalid super geometry magic".into()));
     }
 
-    let metadata_max_size = le_u32(data, offset + 40);
-    let metadata_slot_count = le_u32(data, offset + 44);
-    let logical_block_size = le_u32(data, offset + 48);
+    let metadata_max_size = u32_le(data, offset + 40).ok_or_else(|| truncated("super geometry"))?;
+    let metadata_slot_count =
+        u32_le(data, offset + 44).ok_or_else(|| truncated("super geometry"))?;
+    let logical_block_size =
+        u32_le(data, offset + 48).ok_or_else(|| truncated("super geometry"))?;
 
     Ok(SuperGeometry {
         metadata_max_size,
@@ -96,16 +88,19 @@ struct TableDescriptor {
     entry_size: usize,
 }
 
-fn parse_table_descriptor(data: &[u8], start_offset: usize) -> TableDescriptor {
-    let offset = le_u32(data, start_offset) as usize;
-    let num_entries = le_u32(data, start_offset + 4) as usize;
-    let entry_size = le_u32(data, start_offset + 8) as usize;
+fn parse_table_descriptor(data: &[u8], start_offset: usize) -> Result<TableDescriptor> {
+    let offset = u32_le(data, start_offset)
+        .ok_or_else(|| truncated("LP metadata table descriptor"))? as usize;
+    let num_entries = u32_le(data, start_offset + 4)
+        .ok_or_else(|| truncated("LP metadata table descriptor"))? as usize;
+    let entry_size = u32_le(data, start_offset + 8)
+        .ok_or_else(|| truncated("LP metadata table descriptor"))? as usize;
 
-    TableDescriptor {
+    Ok(TableDescriptor {
         offset,
         num_entries,
         entry_size,
-    }
+    })
 }
 
 /// Ensure the `[offset..offset + num_entries * entry_size]` window
@@ -214,20 +209,21 @@ fn parse_metadata(path: &Path) -> Result<ParsedMetadata> {
         )));
     }
 
-    let magic = le_u32(&data, header_offset);
+    let magic = u32_le(&data, header_offset).ok_or_else(|| truncated("LP metadata header"))?;
     if magic != LP_METADATA_HEADER_MAGIC {
         return Err(DynoError::Tool("Invalid LP metadata header magic".into()));
     }
 
-    let header_size = le_u32(&data, header_offset + 8) as usize;
+    let header_size =
+        u32_le(&data, header_offset + 8).ok_or_else(|| truncated("LP metadata header"))? as usize;
 
-    let partitions_desc = parse_table_descriptor(&data, header_offset + 80);
-    let extents_desc = parse_table_descriptor(&data, header_offset + 92);
-    let groups_desc = parse_table_descriptor(&data, header_offset + 104);
-    let block_devices_desc = parse_table_descriptor(&data, header_offset + 116);
+    let partitions_desc = parse_table_descriptor(&data, header_offset + 80)?;
+    let extents_desc = parse_table_descriptor(&data, header_offset + 92)?;
+    let groups_desc = parse_table_descriptor(&data, header_offset + 104)?;
+    let block_devices_desc = parse_table_descriptor(&data, header_offset + 116)?;
 
     let header_flags = if header_size >= 132 {
-        le_u32(&data, header_offset + 128)
+        u32_le(&data, header_offset + 128).ok_or_else(|| truncated("LP metadata header"))?
     } else {
         0
     };
@@ -253,10 +249,14 @@ fn parse_metadata(path: &Path) -> Result<ParsedMetadata> {
     let mut extents = Vec::with_capacity(extents_desc.num_entries);
     for i in 0..extents_desc.num_entries {
         let entry_offset = table_offset + extents_desc.offset + i * extents_desc.entry_size;
-        let num_sectors = le_u64(&data, entry_offset);
-        let target_type = le_u32(&data, entry_offset + 8);
-        let target_data = le_u64(&data, entry_offset + 12);
-        let target_source = le_u32(&data, entry_offset + 20);
+        let num_sectors =
+            u64_le(&data, entry_offset).ok_or_else(|| truncated("LP metadata extent entry"))?;
+        let target_type =
+            u32_le(&data, entry_offset + 8).ok_or_else(|| truncated("LP metadata extent entry"))?;
+        let target_data = u64_le(&data, entry_offset + 12)
+            .ok_or_else(|| truncated("LP metadata extent entry"))?;
+        let target_source = u32_le(&data, entry_offset + 20)
+            .ok_or_else(|| truncated("LP metadata extent entry"))?;
 
         extents.push(SuperExtent {
             num_sectors,
@@ -270,7 +270,8 @@ fn parse_metadata(path: &Path) -> Result<ParsedMetadata> {
     for i in 0..groups_desc.num_entries {
         let entry_offset = table_offset + groups_desc.offset + i * groups_desc.entry_size;
         let name = decode_c_string(&data[entry_offset..entry_offset + 36]);
-        let maximum_size = le_u64(&data, entry_offset + 40);
+        let maximum_size =
+            u64_le(&data, entry_offset + 40).ok_or_else(|| truncated("LP metadata group entry"))?;
 
         groups.push(SuperGroup { name, maximum_size });
     }
@@ -279,7 +280,8 @@ fn parse_metadata(path: &Path) -> Result<ParsedMetadata> {
     for i in 0..block_devices_desc.num_entries {
         let entry_offset =
             table_offset + block_devices_desc.offset + i * block_devices_desc.entry_size;
-        let size = le_u64(&data, entry_offset + 16);
+        let size = u64_le(&data, entry_offset + 16)
+            .ok_or_else(|| truncated("LP metadata block device entry"))?;
         let name = decode_c_string(&data[entry_offset + 24..entry_offset + 60]);
 
         block_devices.push(SuperBlockDevice { name, size });
@@ -289,10 +291,17 @@ fn parse_metadata(path: &Path) -> Result<ParsedMetadata> {
     for i in 0..partitions_desc.num_entries {
         let entry_offset = table_offset + partitions_desc.offset + i * partitions_desc.entry_size;
         let name = decode_c_string(&data[entry_offset..entry_offset + 36]);
-        let attributes = le_u32(&data, entry_offset + 36);
-        let first_extent_index = le_u32(&data, entry_offset + 40) as usize;
-        let num_extents = le_u32(&data, entry_offset + 44) as usize;
-        let group_index = le_u32(&data, entry_offset + 48) as usize;
+        let attributes = u32_le(&data, entry_offset + 36)
+            .ok_or_else(|| truncated("LP metadata partition entry"))?;
+        let first_extent_index = u32_le(&data, entry_offset + 40)
+            .ok_or_else(|| truncated("LP metadata partition entry"))?
+            as usize;
+        let num_extents = u32_le(&data, entry_offset + 44)
+            .ok_or_else(|| truncated("LP metadata partition entry"))?
+            as usize;
+        let group_index = u32_le(&data, entry_offset + 48)
+            .ok_or_else(|| truncated("LP metadata partition entry"))?
+            as usize;
 
         let group_name = if group_index < groups.len() {
             groups[group_index].name.clone()

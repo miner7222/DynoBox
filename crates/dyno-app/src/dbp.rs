@@ -2204,25 +2204,18 @@ struct ChunkHeader {
 }
 
 fn read_u16(buf: &[u8], off: usize) -> Result<u16> {
-    let bytes = buf
-        .get(off..off + 2)
-        .ok_or_else(|| anyhow!("resources.arsc is truncated at offset {off}"))?;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+    dynobox_core::bytes::u16_le(buf, off)
+        .ok_or_else(|| anyhow!("resources.arsc is truncated at offset {off}"))
 }
 
 fn read_u32(buf: &[u8], off: usize) -> Result<u32> {
-    let bytes = buf
-        .get(off..off + 4)
-        .ok_or_else(|| anyhow!("resources.arsc is truncated at offset {off}"))?;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    dynobox_core::bytes::u32_le(buf, off)
+        .ok_or_else(|| anyhow!("resources.arsc is truncated at offset {off}"))
 }
 
 fn write_u32(buf: &mut [u8], off: usize, value: u32) -> Result<()> {
-    let bytes = buf
-        .get_mut(off..off + 4)
-        .ok_or_else(|| anyhow!("resources.arsc is truncated at offset {off}"))?;
-    bytes.copy_from_slice(&value.to_le_bytes());
-    Ok(())
+    dynobox_core::bytes::put_u32_le(buf, off, value)
+        .ok_or_else(|| anyhow!("resources.arsc is truncated at offset {off}"))
 }
 
 fn chunk_header(buf: &[u8], off: usize) -> Result<ChunkHeader> {

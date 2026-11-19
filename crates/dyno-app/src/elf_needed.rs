@@ -15,6 +15,7 @@
 //! the rest of the file remain valid.
 
 use anyhow::{Result, anyhow, bail};
+use dynobox_core::bytes::{u32_le, u64_le};
 
 const ELF_HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
@@ -459,8 +460,8 @@ fn section_names_range(bytes: &[u8], layout: &Layout) -> Option<(u64, u64)> {
         return None;
     }
     let header = section_header(layout.shoff, layout.shentsize, layout.shstrndx)?;
-    let offset = read_u64(bytes, header + 24)?;
-    let size = read_u64(bytes, header + 32)?;
+    let offset = u64_le(bytes, header + 24)?;
+    let size = u64_le(bytes, header + 32)?;
     let start = usize::try_from(offset).ok()?;
     let len = usize::try_from(size).ok()?;
     if start.checked_add(len)? > bytes.len() {
@@ -489,10 +490,10 @@ fn update_section_headers(bytes: &mut [u8], layout: &Layout, patch: &SectionPatc
     let Some(shstr_header) = section_header(layout.shoff, layout.shentsize, layout.shstrndx) else {
         return;
     };
-    let Some(name_offset) = read_u64(bytes, shstr_header + 24) else {
+    let Some(name_offset) = u64_le(bytes, shstr_header + 24) else {
         return;
     };
-    let Some(name_size) = read_u64(bytes, shstr_header + 32) else {
+    let Some(name_size) = u64_le(bytes, shstr_header + 32) else {
         return;
     };
     let (Ok(name_start), Ok(name_end)) = (usize::try_from(name_offset), usize::try_from(name_size))
@@ -508,7 +509,7 @@ fn update_section_headers(bytes: &mut [u8], layout: &Layout, patch: &SectionPatc
         let Some(header) = section_header(layout.shoff, layout.shentsize, index) else {
             return;
         };
-        let Some(name) = read_u32(bytes, header) else {
+        let Some(name) = u32_le(bytes, header) else {
             return;
         };
         let Some(name) = string_at(&names, name as usize) else {
@@ -549,23 +550,11 @@ fn u32_at(bytes: &[u8], offset: usize) -> Result<u32> {
 }
 
 fn u64_at(bytes: &[u8], offset: usize) -> Result<u64> {
-    read_u64(bytes, offset).ok_or_else(|| anyhow!("elf: truncated u64 at {offset:#x}"))
+    u64_le(bytes, offset).ok_or_else(|| anyhow!("elf: truncated u64 at {offset:#x}"))
 }
 
 fn i64_at(bytes: &[u8], offset: usize) -> Result<i64> {
     Ok(u64_at(bytes, offset)? as i64)
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    let raw = bytes.get(offset..offset + 4)?;
-    Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    let raw = bytes.get(offset..offset + 8)?;
-    Some(u64::from_le_bytes([
-        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-    ]))
 }
 
 fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {

@@ -12,6 +12,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use dynobox_core::bytes;
 use sha2::{Digest, Sha256};
 
 const BOOT_MAGIC: &[u8; 8] = b"ANDROID!";
@@ -35,21 +36,15 @@ fn align(n: usize) -> usize {
 }
 
 fn u32_le(data: &[u8], at: usize) -> Result<u32> {
-    data.get(at..at + 4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| anyhow!("boot image header truncated"))
+    bytes::u32_le(data, at).ok_or_else(|| anyhow!("boot image header truncated"))
 }
 
 fn u32_be(data: &[u8], at: usize) -> Result<u32> {
-    data.get(at..at + 4)
-        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-        .ok_or_else(|| anyhow!("AVB data truncated at {at}"))
+    bytes::u32_be(data, at).ok_or_else(|| anyhow!("AVB data truncated at {at}"))
 }
 
 fn u64_be(data: &[u8], at: usize) -> Result<u64> {
-    data.get(at..at + 8)
-        .map(|b| u64::from_be_bytes(b.try_into().expect("8 bytes")))
-        .ok_or_else(|| anyhow!("AVB data truncated at {at}"))
+    bytes::u64_be(data, at).ok_or_else(|| anyhow!("AVB data truncated at {at}"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

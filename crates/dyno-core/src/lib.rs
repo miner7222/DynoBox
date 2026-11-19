@@ -1,4 +1,5 @@
 pub mod ab_slot;
+pub mod bytes;
 pub mod error;
 pub mod hex;
 #[cfg(any(test, feature = "testutil"))]
