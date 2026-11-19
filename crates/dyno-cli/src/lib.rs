@@ -765,6 +765,450 @@ fn parse_system_spl(value: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Progress-format-dependent event sinks shared by every subcommand handler.
+struct Sinks {
+    format: ProgressFormat,
+    text: render::TextSink,
+}
+
+impl Sinks {
+    /// Initialise logging (text mode only) and build the sinks.
+    fn new(format: ProgressFormat) -> Self {
+        if format == ProgressFormat::Text {
+            setup_logging();
+        }
+        Self {
+            format,
+            text: build_text_sink(),
+        }
+    }
+
+    fn is_text(&self) -> bool {
+        self.format == ProgressFormat::Text
+    }
+
+    fn jsonl() -> impl FnMut(ProgressEvent) {
+        |event: ProgressEvent| {
+            let _ = print_json_line(&event);
+        }
+    }
+
+    fn unpack(&mut self, request: &UnpackRequest) -> anyhow::Result<()> {
+        match self.format {
+            ProgressFormat::Text => run_unpack(request, &mut self.text),
+            ProgressFormat::Jsonl => run_unpack(request, &mut Self::jsonl()),
+        }
+    }
+
+    fn apply(&mut self, request: &ApplyRequest) -> anyhow::Result<()> {
+        match self.format {
+            ProgressFormat::Text => run_apply(request, &mut self.text),
+            ProgressFormat::Jsonl => run_apply(request, &mut Self::jsonl()),
+        }
+    }
+
+    fn resign(&mut self, request: &ResignRequest) -> anyhow::Result<()> {
+        match self.format {
+            ProgressFormat::Text => run_resign(request, &mut self.text),
+            ProgressFormat::Jsonl => run_resign(request, &mut Self::jsonl()),
+        }
+    }
+
+    fn repack(&mut self, request: &RepackRequest) -> anyhow::Result<()> {
+        match self.format {
+            ProgressFormat::Text => run_repack(request, &mut self.text),
+            ProgressFormat::Jsonl => run_repack(request, &mut Self::jsonl()),
+        }
+    }
+
+    fn generate_ota(
+        &mut self,
+        request: &dynobox_app::ota::OtaRequest,
+    ) -> anyhow::Result<dynobox_app::ota::GeneratedOta> {
+        match self.format {
+            ProgressFormat::Text => dynobox_app::ota::generate_ota(request, &mut self.text),
+            ProgressFormat::Jsonl => dynobox_app::ota::generate_ota(request, &mut Self::jsonl()),
+        }
+    }
+}
+
+/// Write `report` to `output_path` (creating parent directories), or print it
+/// to stdout when no path was resolved.
+fn write_report(output_path: Option<PathBuf>, report: &str, sinks: &Sinks) -> anyhow::Result<()> {
+    if let Some(output_path) = output_path {
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut file = std::fs::File::create(&output_path)?;
+        file.write_all(report.as_bytes())?;
+        if sinks.is_text() {
+            info!("saved: {}", output_path.display());
+        }
+    } else {
+        print!("{report}");
+    }
+    Ok(())
+}
+
+fn handle_unpack(command: Commands, sinks: &mut Sinks) -> anyhow::Result<()> {
+    let Commands::Unpack {
+        input,
+        output,
+        integrity_key,
+        resign,
+        repack,
+        key,
+        algorithm,
+        force,
+        rollback,
+        boot_spl,
+        vendor_spl,
+        system_spl,
+        fuck_lgsi,
+        debloat,
+        add_overlay,
+        add_spoof,
+        plus,
+        info,
+        complete,
+    } = command
+    else {
+        unreachable!("handle_unpack called with a non-unpack command");
+    };
+
+    if resign && key.is_none() {
+        anyhow::bail!("`unpack --resign` requires `--key`.");
+    }
+
+    let out_dir = resolve_output_dir(output, default_output_name_for_unpack(resign, repack));
+    let request = UnpackRequest {
+        input,
+        output: out_dir,
+        integrity_key,
+        resign: make_resign_config(
+            key,
+            algorithm,
+            force,
+            rollback,
+            boot_spl,
+            vendor_spl,
+            system_spl,
+            resolve_fuck_lgsi_mode(fuck_lgsi),
+            resolve_debloat_mode(debloat),
+            add_overlay,
+            add_spoof,
+            plus,
+        ),
+        repack,
+        complete,
+        info,
+    };
+    sinks.unpack(&request)
+}
+
+fn handle_apply(command: Commands, sinks: &mut Sinks) -> anyhow::Result<()> {
+    let Commands::Apply {
+        input,
+        output,
+        integrity_key,
+        mut unpack,
+        mut resign,
+        mut repack,
+        key,
+        algorithm,
+        force,
+        rollback,
+        boot_spl,
+        vendor_spl,
+        system_spl,
+        fuck_lgsi,
+        debloat,
+        add_overlay,
+        add_spoof,
+        plus,
+        info,
+        complete,
+        ota_zips,
+    } = command
+    else {
+        unreachable!("handle_apply called with a non-apply command");
+    };
+
+    // Extract bare pipeline keywords from positional args.
+    // Users can write `apply ota1.zip resign repack` instead of
+    // `apply ota1.zip --resign --repack`.
+    let real_zips = parse_apply_positional_args(&ota_zips, &mut unpack, &mut resign, &mut repack)?;
+
+    if real_zips.is_empty() {
+        anyhow::bail!("No OTA zip files provided.");
+    }
+
+    let resign_options = ApplyResignOptions {
+        key: &key,
+        algorithm: &algorithm,
+        force,
+        rollback_index: &rollback,
+        boot_spl: &boot_spl,
+        vendor_spl: &vendor_spl,
+        system_spl: &system_spl,
+        fuck_lgsi: &fuck_lgsi,
+        debloat: debloat.is_some(),
+        add_overlay: &add_overlay,
+        add_spoof: &add_spoof,
+        plus: &plus,
+    };
+    validate_apply_resign_options(resign, &resign_options)?;
+
+    let lgsi_mode = resolve_fuck_lgsi_mode(fuck_lgsi);
+    let debloat_mode = resolve_debloat_mode(debloat);
+    let out_dir = resolve_output_dir(output, default_output_name_for_apply(resign, repack));
+    let request = ApplyRequest {
+        input,
+        output: out_dir,
+        integrity_key,
+        ota_zips: real_zips,
+        force_unpack: unpack,
+        resign: make_resign_config(
+            key,
+            algorithm,
+            force,
+            rollback,
+            boot_spl,
+            vendor_spl,
+            system_spl,
+            lgsi_mode,
+            debloat_mode,
+            add_overlay,
+            add_spoof,
+            plus,
+        ),
+        repack,
+        complete,
+        info,
+    };
+    sinks.apply(&request)
+}
+
+fn handle_resign(command: Commands, sinks: &mut Sinks) -> anyhow::Result<()> {
+    let Commands::Resign {
+        input,
+        output,
+        integrity_key,
+        key,
+        algorithm,
+        force,
+        rollback,
+        boot_spl,
+        vendor_spl,
+        system_spl,
+        fuck_lgsi,
+        debloat,
+        add_overlay,
+        add_spoof,
+        plus,
+        info,
+        repack,
+    } = command
+    else {
+        unreachable!("handle_resign called with a non-resign command");
+    };
+
+    let out_dir = resolve_output_dir(output, default_output_name_for_resign(repack));
+    let lgsi_mode = resolve_fuck_lgsi_mode(fuck_lgsi);
+    let request = ResignRequest {
+        input,
+        output: out_dir,
+        integrity_key,
+        config: ResignConfig {
+            key,
+            algorithm,
+            force,
+            rollback_index: rollback,
+            boot_spl,
+            vendor_spl,
+            system_spl,
+            fuck_lgsi: lgsi_mode,
+            debloat: resolve_debloat_mode(debloat),
+            add_overlay,
+            add_spoof,
+            plus,
+        },
+        repack,
+        info,
+    };
+    sinks.resign(&request)
+}
+
+fn handle_repack(
+    input: PathBuf,
+    output: Option<PathBuf>,
+    integrity_key: Option<PathBuf>,
+    sinks: &mut Sinks,
+) -> anyhow::Result<()> {
+    let out_dir = resolve_output_dir(output, "output_repack");
+    let request = RepackRequest {
+        input,
+        output: out_dir,
+        integrity_key,
+    };
+    sinks.repack(&request)
+}
+
+fn handle_info(
+    input: PathBuf,
+    format: ReportFormat,
+    output: Option<PathBuf>,
+    sinks: &Sinks,
+) -> anyhow::Result<()> {
+    if sinks.is_text() {
+        info!("info: {}", input.display());
+    }
+
+    let report = match format {
+        ReportFormat::Text => avbtool_rs::info::generate_info_report(&input)?,
+        ReportFormat::Json => {
+            let entries = avbtool_rs::info::scan_input(&input)?;
+            serde_json::to_string_pretty(&entries)?
+        }
+    };
+    write_report(resolve_info_output_path(output, format), &report, sinks)
+}
+
+fn handle_verify(
+    input: PathBuf,
+    format: ReportFormat,
+    output: Option<PathBuf>,
+    options: VerificationOptions,
+    sinks: &Sinks,
+) -> anyhow::Result<()> {
+    if sinks.is_text() {
+        info!("verify: {}", input.display());
+    }
+
+    let report = verify_input_with_options(&input, &options)?;
+    let rendered = match format {
+        ReportFormat::Text => render_verification_report(&report),
+        ReportFormat::Json => serde_json::to_string_pretty(&report)?,
+    };
+    write_report(resolve_verify_output_path(output, format), &rendered, sinks)?;
+
+    dynobox_app::ensure_verification_clean(&report)
+}
+
+fn handle_integrity_keygen(
+    private_key: PathBuf,
+    public_key: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let public_key = public_key.unwrap_or_else(|| default_public_key_path(&private_key));
+    let key_id = generate_integrity_keypair(&private_key, &public_key)?;
+    println!("Generated Ed25519 integrity key: {key_id}");
+    println!("Private key: {}", private_key.display());
+    println!("Public key:  {}", public_key.display());
+    Ok(())
+}
+
+fn handle_ota(command: OtaCommand, sinks: &mut Sinks) -> anyhow::Result<()> {
+    match command {
+        OtaCommand::Keygen {
+            key,
+            cert,
+            bits,
+            subject,
+        } => handle_ota_keygen(&key, &cert, bits, &subject),
+        OtaCommand::Generate {
+            source,
+            target,
+            reference,
+            key,
+            cert,
+            output,
+            allow_avb_mismatch,
+            delta,
+            exclude,
+        } => handle_ota_generate(
+            dynobox_app::ota::OtaRequest {
+                source,
+                target,
+                reference,
+                key,
+                cert,
+                output,
+                allow_avb_mismatch,
+                force_delta: delta,
+                exclude,
+            },
+            sinks,
+        ),
+        OtaCommand::Verify { input, cert } => handle_ota_verify(&input, cert.as_deref()),
+    }
+}
+
+fn handle_ota_keygen(key: &Path, cert: &Path, bits: usize, subject: &str) -> anyhow::Result<()> {
+    let generated = dynobox_app::ota::generate_ota_keypair(key, cert, bits, subject)?;
+    println!("Generated {}-bit OTA signing key", generated.bits);
+    println!("Private key: {}", key.display());
+    println!("Certificate: {}", cert.display());
+    println!("Certificate SHA-256: {}", generated.cert_sha256);
+    Ok(())
+}
+
+fn handle_ota_generate(
+    request: dynobox_app::ota::OtaRequest,
+    sinks: &mut Sinks,
+) -> anyhow::Result<()> {
+    let generated = sinks.generate_ota(&request)?;
+    info!(
+        "ota: {} ({} partitions, {} bytes), verified",
+        request.output.display(),
+        generated.partitions,
+        generated.size
+    );
+    if let Some(stats) = generated.delta {
+        info!(
+            "ota: blocks copied in place {}, moved {}, zero {}, written {}",
+            stats.unchanged_blocks, stats.moved_blocks, stats.zero_blocks, stats.written_blocks
+        );
+    }
+    if let Some(stats) = generated.incremental {
+        info!(
+            "ota: {} OEM operations reused; regenerated {} (source changed), {} (target changed), {} (not replayable); {} added",
+            stats.kept,
+            stats.source_changed,
+            stats.target_changed,
+            stats.unreplayable,
+            stats.filled
+        );
+    }
+    Ok(())
+}
+
+fn handle_ota_verify(input: &Path, cert: Option<&Path>) -> anyhow::Result<()> {
+    let trusted = cert.map(dynobox_ota::Certificate::load).transpose()?;
+    let verified = dynobox_ota::verify::verify_package(input, trusted.as_ref())?;
+    let post = verified.metadata.postcondition.unwrap_or_default();
+    println!("OTA package OK: {}", input.display());
+    println!(
+        "Signer: {}{}",
+        verified.signer.subject_summary(),
+        if trusted.is_some() {
+            " (trusted)"
+        } else {
+            " (not checked against a certificate)"
+        }
+    );
+    println!(
+        "Payload: minor version {}, {} partitions",
+        verified.manifest.minor_version.unwrap_or(0),
+        verified.manifest.partitions.len()
+    );
+    if let Some(build) = post.build.first() {
+        println!("Target build: {build}");
+    }
+    Ok(())
+}
+
 /// Entry point for the DynoBox CLI. The `dynobox` binary is a thin
 /// wrapper that calls `cli_main(std::env::args_os())`. The dual-mode
 /// `dynobox-gui` binary calls into this function directly when its
@@ -779,398 +1223,43 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let cli = Cli::parse_from(args);
-
-    if cli.progress_format == ProgressFormat::Text {
-        setup_logging();
-    }
-
-    let mut text_sink = build_text_sink();
-    let mut jsonl_sink = |event: ProgressEvent| {
-        let _ = print_json_line(&event);
-    };
+    let mut sinks = Sinks::new(cli.progress_format);
 
     match cli.command {
-        Commands::Unpack {
-            input,
-            output,
-            integrity_key,
-            resign,
-            repack,
-            key,
-            algorithm,
-            force,
-            rollback,
-            boot_spl,
-            vendor_spl,
-            system_spl,
-            fuck_lgsi,
-            debloat,
-            add_overlay,
-            add_spoof,
-            plus,
-            info,
-            complete,
-        } => {
-            if resign && key.is_none() {
-                anyhow::bail!("`unpack --resign` requires `--key`.");
-            }
-
-            let out_dir =
-                resolve_output_dir(output, default_output_name_for_unpack(resign, repack));
-            let request = UnpackRequest {
-                input,
-                output: out_dir,
-                integrity_key,
-                resign: make_resign_config(
-                    key,
-                    algorithm,
-                    force,
-                    rollback,
-                    boot_spl,
-                    vendor_spl,
-                    system_spl,
-                    resolve_fuck_lgsi_mode(fuck_lgsi),
-                    resolve_debloat_mode(debloat),
-                    add_overlay,
-                    add_spoof,
-                    plus,
-                ),
-                repack,
-                complete,
-                info,
-            };
-            match cli.progress_format {
-                ProgressFormat::Text => run_unpack(&request, &mut text_sink),
-                ProgressFormat::Jsonl => run_unpack(&request, &mut jsonl_sink),
-            }
-        }
-        Commands::Apply {
-            input,
-            output,
-            integrity_key,
-            mut unpack,
-            mut resign,
-            mut repack,
-            key,
-            algorithm,
-            force,
-            rollback,
-            boot_spl,
-            vendor_spl,
-            system_spl,
-            fuck_lgsi,
-            debloat,
-            add_overlay,
-            add_spoof,
-            plus,
-            info,
-            complete,
-            ota_zips,
-        } => {
-            // Extract bare pipeline keywords from positional args.
-            // Users can write `apply ota1.zip resign repack` instead of
-            // `apply ota1.zip --resign --repack`.
-            let real_zips =
-                parse_apply_positional_args(&ota_zips, &mut unpack, &mut resign, &mut repack)?;
-
-            if real_zips.is_empty() {
-                anyhow::bail!("No OTA zip files provided.");
-            }
-
-            let resign_options = ApplyResignOptions {
-                key: &key,
-                algorithm: &algorithm,
-                force,
-                rollback_index: &rollback,
-                boot_spl: &boot_spl,
-                vendor_spl: &vendor_spl,
-                system_spl: &system_spl,
-                fuck_lgsi: &fuck_lgsi,
-                debloat: debloat.is_some(),
-                add_overlay: &add_overlay,
-                add_spoof: &add_spoof,
-                plus: &plus,
-            };
-            validate_apply_resign_options(resign, &resign_options)?;
-
-            let lgsi_mode = resolve_fuck_lgsi_mode(fuck_lgsi);
-            let debloat_mode = resolve_debloat_mode(debloat);
-            let out_dir = resolve_output_dir(output, default_output_name_for_apply(resign, repack));
-            let request = ApplyRequest {
-                input,
-                output: out_dir,
-                integrity_key,
-                ota_zips: real_zips,
-                force_unpack: unpack,
-                resign: make_resign_config(
-                    key,
-                    algorithm,
-                    force,
-                    rollback,
-                    boot_spl,
-                    vendor_spl,
-                    system_spl,
-                    lgsi_mode,
-                    debloat_mode,
-                    add_overlay,
-                    add_spoof,
-                    plus,
-                ),
-                repack,
-                complete,
-                info,
-            };
-            match cli.progress_format {
-                ProgressFormat::Text => run_apply(&request, &mut text_sink),
-                ProgressFormat::Jsonl => run_apply(&request, &mut jsonl_sink),
-            }
-        }
-        Commands::Resign {
-            input,
-            output,
-            integrity_key,
-            key,
-            algorithm,
-            force,
-            rollback,
-            boot_spl,
-            vendor_spl,
-            system_spl,
-            fuck_lgsi,
-            debloat,
-            add_overlay,
-            add_spoof,
-            plus,
-            info,
-            repack,
-        } => {
-            let out_dir = resolve_output_dir(output, default_output_name_for_resign(repack));
-            let lgsi_mode = resolve_fuck_lgsi_mode(fuck_lgsi);
-            let request = ResignRequest {
-                input,
-                output: out_dir,
-                integrity_key,
-                config: ResignConfig {
-                    key,
-                    algorithm,
-                    force,
-                    rollback_index: rollback,
-                    boot_spl,
-                    vendor_spl,
-                    system_spl,
-                    fuck_lgsi: lgsi_mode,
-                    debloat: resolve_debloat_mode(debloat),
-                    add_overlay,
-                    add_spoof,
-                    plus,
-                },
-                repack,
-                info,
-            };
-            match cli.progress_format {
-                ProgressFormat::Text => run_resign(&request, &mut text_sink),
-                ProgressFormat::Jsonl => run_resign(&request, &mut jsonl_sink),
-            }
-        }
+        command @ Commands::Unpack { .. } => handle_unpack(command, &mut sinks),
+        command @ Commands::Apply { .. } => handle_apply(command, &mut sinks),
+        command @ Commands::Resign { .. } => handle_resign(command, &mut sinks),
         Commands::Repack {
             input,
             output,
             integrity_key,
-        } => {
-            let out_dir = resolve_output_dir(output, "output_repack");
-            let request = RepackRequest {
-                input,
-                output: out_dir,
-                integrity_key,
-            };
-            match cli.progress_format {
-                ProgressFormat::Text => run_repack(&request, &mut text_sink),
-                ProgressFormat::Jsonl => run_repack(&request, &mut jsonl_sink),
-            }
-        }
+        } => handle_repack(input, output, integrity_key, &mut sinks),
         Commands::Info {
             input,
             format,
             output,
-        } => {
-            if cli.progress_format == ProgressFormat::Text {
-                info!("info: {}", input.display());
-            }
-
-            let report = match format {
-                ReportFormat::Text => avbtool_rs::info::generate_info_report(&input)?,
-                ReportFormat::Json => {
-                    let entries = avbtool_rs::info::scan_input(&input)?;
-                    serde_json::to_string_pretty(&entries)?
-                }
-            };
-            if let Some(output_path) = resolve_info_output_path(output, format) {
-                if let Some(parent) = output_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                }
-                let mut file = std::fs::File::create(&output_path)?;
-                file.write_all(report.as_bytes())?;
-                if cli.progress_format == ProgressFormat::Text {
-                    info!("saved: {}", output_path.display());
-                }
-            } else {
-                print!("{report}");
-            }
-            Ok(())
-        }
+        } => handle_info(input, format, output, &sinks),
         Commands::Verify {
             input,
             format,
             output,
             trusted_integrity_key,
             trust_manifest_attestation,
-        } => {
-            if cli.progress_format == ProgressFormat::Text {
-                info!("verify: {}", input.display());
-            }
-
-            let report = verify_input_with_options(
-                &input,
-                &VerificationOptions {
-                    trusted_integrity_keys: trusted_integrity_key,
-                    trust_manifest_attestation,
-                },
-            )?;
-            let rendered = match format {
-                ReportFormat::Text => render_verification_report(&report),
-                ReportFormat::Json => serde_json::to_string_pretty(&report)?,
-            };
-            if let Some(output_path) = resolve_verify_output_path(output, format) {
-                if let Some(parent) = output_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                }
-                let mut file = std::fs::File::create(&output_path)?;
-                file.write_all(rendered.as_bytes())?;
-                if cli.progress_format == ProgressFormat::Text {
-                    info!("saved: {}", output_path.display());
-                }
-            } else {
-                print!("{rendered}");
-            }
-
-            dynobox_app::ensure_verification_clean(&report)
-        }
+        } => handle_verify(
+            input,
+            format,
+            output,
+            VerificationOptions {
+                trusted_integrity_keys: trusted_integrity_key,
+                trust_manifest_attestation,
+            },
+            &sinks,
+        ),
         Commands::IntegrityKeygen {
             private_key,
             public_key,
-        } => {
-            let public_key = public_key.unwrap_or_else(|| default_public_key_path(&private_key));
-            let key_id = generate_integrity_keypair(&private_key, &public_key)?;
-            println!("Generated Ed25519 integrity key: {key_id}");
-            println!("Private key: {}", private_key.display());
-            println!("Public key:  {}", public_key.display());
-            Ok(())
-        }
-        Commands::Ota {
-            command:
-                OtaCommand::Keygen {
-                    key,
-                    cert,
-                    bits,
-                    subject,
-                },
-        } => {
-            let generated = dynobox_app::ota::generate_ota_keypair(&key, &cert, bits, &subject)?;
-            println!("Generated {}-bit OTA signing key", generated.bits);
-            println!("Private key: {}", key.display());
-            println!("Certificate: {}", cert.display());
-            println!("Certificate SHA-256: {}", generated.cert_sha256);
-            Ok(())
-        }
-        Commands::Ota {
-            command:
-                OtaCommand::Generate {
-                    source,
-                    target,
-                    reference,
-                    key,
-                    cert,
-                    output,
-                    allow_avb_mismatch,
-                    delta,
-                    exclude,
-                },
-        } => {
-            let request = dynobox_app::ota::OtaRequest {
-                source,
-                target,
-                reference,
-                key,
-                cert,
-                output: output.clone(),
-                allow_avb_mismatch,
-                force_delta: delta,
-                exclude,
-            };
-            let generated = match cli.progress_format {
-                ProgressFormat::Text => dynobox_app::ota::generate_ota(&request, &mut text_sink),
-                ProgressFormat::Jsonl => dynobox_app::ota::generate_ota(&request, &mut jsonl_sink),
-            }?;
-            info!(
-                "ota: {} ({} partitions, {} bytes), verified",
-                output.display(),
-                generated.partitions,
-                generated.size
-            );
-            if let Some(stats) = generated.delta {
-                info!(
-                    "ota: blocks copied in place {}, moved {}, zero {}, written {}",
-                    stats.unchanged_blocks,
-                    stats.moved_blocks,
-                    stats.zero_blocks,
-                    stats.written_blocks
-                );
-            }
-            if let Some(stats) = generated.incremental {
-                info!(
-                    "ota: {} OEM operations reused; regenerated {} (source changed), {} (target changed), {} (not replayable); {} added",
-                    stats.kept,
-                    stats.source_changed,
-                    stats.target_changed,
-                    stats.unreplayable,
-                    stats.filled
-                );
-            }
-            Ok(())
-        }
-        Commands::Ota {
-            command: OtaCommand::Verify { input, cert },
-        } => {
-            let trusted = cert
-                .as_deref()
-                .map(dynobox_ota::Certificate::load)
-                .transpose()?;
-            let verified = dynobox_ota::verify::verify_package(&input, trusted.as_ref())?;
-            let post = verified.metadata.postcondition.unwrap_or_default();
-            println!("OTA package OK: {}", input.display());
-            println!(
-                "Signer: {}{}",
-                verified.signer.subject_summary(),
-                if trusted.is_some() {
-                    " (trusted)"
-                } else {
-                    " (not checked against a certificate)"
-                }
-            );
-            println!(
-                "Payload: minor version {}, {} partitions",
-                verified.manifest.minor_version.unwrap_or(0),
-                verified.manifest.partitions.len()
-            );
-            if let Some(build) = post.build.first() {
-                println!("Target build: {build}");
-            }
-            Ok(())
-        }
+        } => handle_integrity_keygen(private_key, public_key),
+        Commands::Ota { command } => handle_ota(command, &mut sinks),
     }
 }
 
