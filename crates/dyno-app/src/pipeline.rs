@@ -3093,15 +3093,7 @@ where
 
     let mut report = PipelineReport::new("resign", out_dir);
 
-    if let Some(spl) = config.boot_spl.as_deref() {
-        validate_spl_format(spl)?;
-    }
-    if let Some(spl) = config.vendor_spl.as_deref() {
-        validate_vendor_spl_format(spl)?;
-    }
-    if let Some(spl) = config.system_spl.as_deref() {
-        validate_system_spl_format(spl)?;
-    }
+    validate_resign_spl_formats(config)?;
 
     recreate_dir_safe(out_dir, &[input])?;
 
@@ -3112,6 +3104,183 @@ where
         .iter()
         .find_map(|path| read_image_pubkey_sha1(path).ok().flatten());
 
+    let moved_private_paths = stage_resign_inputs(input, out_dir, move_inputs, events)?;
+
+    let (effective_rollback, images) =
+        resolve_resign_rollback(input, config, all_images, &mut report, events)?;
+
+    let mut local_inode_cache = LocalInodeCache::default();
+    for path in moved_private_paths {
+        local_inode_cache.seen.insert(path);
+    }
+    let mut run = ResignRun {
+        out_dir,
+        config,
+        effective_rollback,
+        report,
+        images,
+        local_inode_cache,
+        prepared_vbmeta: BTreeMap::new(),
+        dirty_partitions: BTreeMap::new(),
+        feature_times: Vec::new(),
+        feature_mark: std::time::Instant::now(),
+    };
+
+    let (vendor_spl_applied, system_spl_applied) = resign_ext_spl(&mut run, events)?;
+    run.mark_feature("spl");
+
+    if let Some(lgsi_mode) = config.fuck_lgsi.as_ref() {
+        resign_fuck_lgsi(&mut run, lgsi_mode, events)?;
+    }
+    run.mark_feature("lgsi");
+
+    if let Some(debloat_mode) = config.debloat.as_ref() {
+        run_debloat(
+            out_dir,
+            debloat_mode,
+            events,
+            &mut run.local_inode_cache,
+            &mut run.dirty_partitions,
+            &mut run.report,
+        )?;
+    }
+    run.mark_feature("debloat");
+
+    if !config.add_overlay.is_empty() {
+        run_add_overlay(
+            out_dir,
+            &config.add_overlay,
+            events,
+            &mut run.local_inode_cache,
+            &mut run.dirty_partitions,
+            &mut run.report,
+        )?;
+    }
+    run.mark_feature("overlay");
+
+    if let Some(json_path) = config.add_spoof.as_deref() {
+        run_add_spoof(
+            out_dir,
+            json_path,
+            events,
+            &mut run.local_inode_cache,
+            &mut run.dirty_partitions,
+            &mut run.images,
+            &mut run.report,
+        )?;
+    }
+    run.mark_feature("spoof");
+
+    // --plus: apply external `.dbp` patches to files inside the partition
+    // images. Mutation-only here; each touched partition's dm-verity is
+    // regenerated once by the deferred pass below (coalesced with any
+    // --system-spl / --fuck-lgsi / --debloat edits) and its owning vbmeta
+    // re-signed by the resign loop.
+    if !config.plus.is_empty() {
+        resign_plus(&mut run, events)?;
+    }
+    run.mark_feature("plus");
+
+    resign_deferred_verity(&mut run, events)?;
+    run.mark_feature("verity");
+
+    if let Some(new_spl) = config.boot_spl.as_deref() {
+        prepare_resign_boot_spl(&mut run, input, new_spl)?;
+    }
+
+    // Detect a key change between the OEM signing key already on the
+    // partitions and the key the resign loop is about to substitute in.
+    // The bootloader (e.g. abl.elf on TB322 / SDM-class devices) only
+    // verifies signatures against keys it was built with; a key change
+    // therefore usually requires also flashing an abl.elf that accepts
+    // the new key, otherwise the device refuses to boot. Capture both
+    // sha1s now so we can emit a single warning at the end of the
+    // resign stage without having to revisit every image.
+    let new_key_pubkey_sha1 = avbtool_rs::crypto::load_key_from_spec(&config.key)
+        .ok()
+        .map(|k| k.public_key_sha1());
+
+    let (resigned_count, skipped_unsigned_count) =
+        resign_images(&mut run, &vendor_spl_applied, &system_spl_applied, events)?;
+    run.feature_times
+        .push(("sign".to_string(), run.feature_mark.elapsed().as_secs_f64()));
+
+    finish_resign_report(
+        &mut run,
+        resigned_count,
+        skipped_unsigned_count,
+        original_key_pubkey_sha1,
+        new_key_pubkey_sha1,
+        events,
+    )?;
+
+    message(
+        events,
+        MessageLevel::Info,
+        format!("resign: {:.1}s", resign_started.elapsed().as_secs_f64()),
+    );
+    events.emit(ProgressEvent::StageCompleted {
+        stage: StageKind::Resign,
+    });
+    Ok(())
+}
+
+/// Resign-stage state shared by the feature steps of
+/// [`run_resign_stage_impl`], built once the input is staged and the
+/// rollback override is resolved.
+struct ResignRun<'a> {
+    out_dir: &'a Path,
+    config: &'a ResignConfig,
+    effective_rollback: Option<u64>,
+    report: PipelineReport,
+    images: Vec<PathBuf>,
+    local_inode_cache: LocalInodeCache,
+    prepared_vbmeta: BTreeMap<String, PreparedVbmetaResign>,
+    // Partitions whose ext4 data was mutated by SPL / fuck-lgsi / debloat.
+    // dm-verity is regenerated for each exactly once, after all mutating ops,
+    // instead of once per op — see the deferred pass below. Maps the AVB
+    // partition name (e.g. "system") to its image path in `out_dir`.
+    dirty_partitions: BTreeMap<String, PathBuf>,
+    // Per-feature wall-clock timings, reported once at the end of the stage so
+    // a multi-minute resign can be attributed to a concrete feature block.
+    feature_times: Vec<(String, f64)>,
+    feature_mark: std::time::Instant,
+}
+
+impl ResignRun<'_> {
+    /// Record the time since the previous mark under `label` and restart the
+    /// clock for the next feature block.
+    fn mark_feature(&mut self, label: &str) {
+        self.feature_times
+            .push((label.to_string(), self.feature_mark.elapsed().as_secs_f64()));
+        self.feature_mark = std::time::Instant::now();
+    }
+}
+
+fn validate_resign_spl_formats(config: &ResignConfig) -> anyhow::Result<()> {
+    if let Some(spl) = config.boot_spl.as_deref() {
+        validate_spl_format(spl)?;
+    }
+    if let Some(spl) = config.vendor_spl.as_deref() {
+        validate_vendor_spl_format(spl)?;
+    }
+    if let Some(spl) = config.system_spl.as_deref() {
+        validate_system_spl_format(spl)?;
+    }
+    Ok(())
+}
+
+/// Stage every top-level input file into `out_dir`. Returns the paths that a
+/// move left as private inodes.
+fn stage_resign_inputs<S>(
+    input: &Path,
+    out_dir: &Path,
+    move_inputs: bool,
+    events: &mut S,
+) -> anyhow::Result<Vec<PathBuf>>
+where
+    S: EventSink + ?Sized,
+{
     // Copy ALL input files to output first (preserves non-.img files like .elf,
     // .mbn). The apply pipeline hands us a disposable stage directory and asks
     // for a move instead, which leaves private inodes behind and avoids
@@ -3131,7 +3300,20 @@ where
     } else {
         copy_all_top_level_files(input, out_dir)?;
     }
+    Ok(moved_private_paths)
+}
 
+/// Resolve the effective rollback override and the list of images to re-sign.
+fn resolve_resign_rollback<S>(
+    input: &Path,
+    config: &ResignConfig,
+    all_images: Vec<PathBuf>,
+    report: &mut PipelineReport,
+    events: &mut S,
+) -> anyhow::Result<(Option<u64>, Vec<PathBuf>)>
+where
+    S: EventSink + ?Sized,
+{
     // Resolve --rollback. The flag's purpose is to override the AVB
     // rollback_index on boot.img / vbmeta_system.img so an older firmware can
     // be installed on a device whose anti-rollback counter has already been
@@ -3142,7 +3324,7 @@ where
     // rollback override; the rest of the resign stage continues normally and
     // every resignable image is re-signed without rollback rewrites.
     let mut effective_rollback: Option<u64> = None;
-    let mut images: Vec<PathBuf>;
+    let images: Vec<PathBuf>;
     if let Some(new_ri) = config.rollback_index {
         let filtered: Vec<PathBuf> = all_images
             .iter()
@@ -3217,23 +3399,24 @@ where
     } else {
         images = all_images;
     }
+    Ok((effective_rollback, images))
+}
 
-    let mut local_inode_cache = LocalInodeCache::default();
-    for path in moved_private_paths {
-        local_inode_cache.seen.insert(path);
-    }
-    let mut prepared_vbmeta: BTreeMap<String, PreparedVbmetaResign> = BTreeMap::new();
+/// `(old, new)` value pair of an SPL the resign stage changed.
+type SplChange = (String, String);
 
-    // Partitions whose ext4 data was mutated by SPL / fuck-lgsi / debloat.
-    // dm-verity is regenerated for each exactly once, after all mutating ops,
-    // instead of once per op — see the deferred pass below. Maps the AVB
-    // partition name (e.g. "system") to its image path in `out_dir`.
-    let mut dirty_partitions: BTreeMap<String, PathBuf> = BTreeMap::new();
-
-    // Per-feature wall-clock timings, reported once at the end of the stage so
-    // a multi-minute resign can be attributed to a concrete feature block.
-    let mut feature_times: Vec<(String, f64)> = Vec::new();
-    let mut feature_mark = std::time::Instant::now();
+/// Apply --vendor-spl / --system-spl. Returns the `(old, new)` pair of each
+/// SPL that actually changed.
+fn resign_ext_spl<S>(
+    run: &mut ResignRun<'_>,
+    events: &mut S,
+) -> anyhow::Result<(Option<SplChange>, Option<SplChange>)>
+where
+    S: EventSink + ?Sized,
+{
+    let out_dir = run.out_dir;
+    let config = run.config;
+    let effective_rollback = run.effective_rollback;
 
     let vendor_spl_applied = match config.vendor_spl.as_deref() {
         Some(new_spl) => run_ext_spl_step(
@@ -3243,12 +3426,12 @@ where
                 out_dir,
                 config,
                 effective_rollback,
-                local_inode_cache: &mut local_inode_cache,
-                images: &mut images,
-                prepared_vbmeta: &mut prepared_vbmeta,
+                local_inode_cache: &mut run.local_inode_cache,
+                images: &mut run.images,
+                prepared_vbmeta: &mut run.prepared_vbmeta,
             },
-            &mut dirty_partitions,
-            &mut report.vendor_spl,
+            &mut run.dirty_partitions,
+            &mut run.report.vendor_spl,
             events,
         )?,
         None => None,
@@ -3262,326 +3445,304 @@ where
                 out_dir,
                 config,
                 effective_rollback,
-                local_inode_cache: &mut local_inode_cache,
-                images: &mut images,
-                prepared_vbmeta: &mut prepared_vbmeta,
+                local_inode_cache: &mut run.local_inode_cache,
+                images: &mut run.images,
+                prepared_vbmeta: &mut run.prepared_vbmeta,
             },
-            &mut dirty_partitions,
-            &mut report.system_spl,
+            &mut run.dirty_partitions,
+            &mut run.report.system_spl,
             events,
         )?,
         None => None,
     };
-    feature_times.push(("spl".to_string(), feature_mark.elapsed().as_secs_f64()));
-    feature_mark = std::time::Instant::now();
+    Ok((vendor_spl_applied, system_spl_applied))
+}
 
+/// Apply --fuck-lgsi to system.img (dm-verity deferred).
+fn resign_fuck_lgsi<S>(
+    run: &mut ResignRun<'_>,
+    lgsi_mode: &FuckLgsiMode,
+    events: &mut S,
+) -> anyhow::Result<()>
+where
+    S: EventSink + ?Sized,
+{
+    let out_dir = run.out_dir;
     let mut fuck_lgsi_applied: Option<(String, String)> = None;
-    if let Some(lgsi_mode) = config.fuck_lgsi.as_ref() {
-        require_images_exist(
-            "--fuck-lgsi",
-            out_dir,
-            &["system.img", "vbmeta_system.img", "product.img"],
-        )?;
-        let lgsi_mode = match lgsi_mode {
-            FuckLgsiMode::Config(path) => {
-                FuckLgsiMode::Config(retain_configured_input(path, out_dir, WORKSPACE_JSON_NAME)?)
-            }
-            FuckLgsiMode::Interactive => FuckLgsiMode::Interactive,
-        };
-        ensure_images_local(
-            &mut local_inode_cache,
-            out_dir,
-            &["system.img", "vbmeta_system.img"],
-        )?;
-        let system_path = out_dir.join("system.img");
-        let vbmeta_system_path = out_dir.join("vbmeta_system.img");
-        let product_path = out_dir.join("product.img");
-        let lgsi_input = FuckLgsiInput {
-            system_image: &system_path,
-            vbmeta_system_image: &vbmeta_system_path,
-            product_image: &product_path,
-            workspace_dir: out_dir,
-            mode: lgsi_mode,
-        };
-        // Defer dm-verity regen: the mutation (framework.jar / ZuiSettings
-        // patches) runs here, but system.img's hash tree is rebuilt once by
-        // the deferred pass so it folds in any --system-spl / --debloat edits.
-        let outcome = apply_fuck_lgsi_with_progress(&lgsi_input, true, None, events)?;
-        match outcome {
-            FuckLgsiOutcome::Patched {
-                applied,
-                skipped,
-                old_root_digest,
-                new_root_digest,
-            } => {
-                for change in &applied {
-                    let LgsiFeatureChange {
-                        name,
-                        from,
-                        to,
-                        invoke_direct_offset_in_jar,
-                    } = change;
-                    message(
-                        events,
-                        MessageLevel::Info,
-                        format!("lgsi {name}: {from} -> {to} @{invoke_direct_offset_in_jar:#x}"),
-                    );
-                }
-                for skip in &skipped {
-                    let LgsiFeatureSkip { name, reason } = skip;
-                    message(
-                        events,
-                        MessageLevel::Warning,
-                        format!("lgsi {name}: skipped ({reason})"),
-                    );
-                }
+    require_images_exist(
+        "--fuck-lgsi",
+        out_dir,
+        &["system.img", "vbmeta_system.img", "product.img"],
+    )?;
+    let lgsi_mode = match lgsi_mode {
+        FuckLgsiMode::Config(path) => {
+            FuckLgsiMode::Config(retain_configured_input(path, out_dir, WORKSPACE_JSON_NAME)?)
+        }
+        FuckLgsiMode::Interactive => FuckLgsiMode::Interactive,
+    };
+    ensure_images_local(
+        &mut run.local_inode_cache,
+        out_dir,
+        &["system.img", "vbmeta_system.img"],
+    )?;
+    let system_path = out_dir.join("system.img");
+    let vbmeta_system_path = out_dir.join("vbmeta_system.img");
+    let product_path = out_dir.join("product.img");
+    let lgsi_input = FuckLgsiInput {
+        system_image: &system_path,
+        vbmeta_system_image: &vbmeta_system_path,
+        product_image: &product_path,
+        workspace_dir: out_dir,
+        mode: lgsi_mode,
+    };
+    // Defer dm-verity regen: the mutation (framework.jar / ZuiSettings
+    // patches) runs here, but system.img's hash tree is rebuilt once by
+    // the deferred pass so it folds in any --system-spl / --debloat edits.
+    let outcome = apply_fuck_lgsi_with_progress(&lgsi_input, true, None, events)?;
+    match outcome {
+        FuckLgsiOutcome::Patched {
+            applied,
+            skipped,
+            old_root_digest,
+            new_root_digest,
+        } => {
+            for change in &applied {
+                let LgsiFeatureChange {
+                    name,
+                    from,
+                    to,
+                    invoke_direct_offset_in_jar,
+                } = change;
                 message(
                     events,
                     MessageLevel::Info,
-                    format!("lgsi: {} features toggled in system.img", applied.len(),),
+                    format!("lgsi {name}: {from} -> {to} @{invoke_direct_offset_in_jar:#x}"),
                 );
-                let report_applied: Vec<ReportLgsiChange> = applied
-                    .iter()
-                    .map(|c| ReportLgsiChange {
-                        name: c.name.clone(),
-                        from: c.from,
-                        to: c.to,
-                    })
-                    .collect();
-                let report_skipped: Vec<ReportLgsiSkip> = skipped
-                    .iter()
-                    .map(|s| ReportLgsiSkip {
-                        name: s.name.clone(),
-                        reason: s.reason.to_string(),
-                    })
-                    .collect();
-                report.lgsi = Some(ReportLgsiRecord {
-                    applied: report_applied,
-                    skipped: report_skipped,
-                    // `new_root_digest` is empty here (verity deferred); the
-                    // deferred pass back-fills it after the single regen.
-                    old_root_digest: old_root_digest.clone(),
-                    new_root_digest: new_root_digest.clone(),
-                });
-                fuck_lgsi_applied = Some((old_root_digest, new_root_digest));
-                dirty_partitions.insert("system".to_string(), system_path.clone());
             }
-            FuckLgsiOutcome::NotApplicable { reason } => {
+            for skip in &skipped {
+                let LgsiFeatureSkip { name, reason } = skip;
                 message(
                     events,
                     MessageLevel::Warning,
-                    format!("lgsi: skipped ({reason}); system.img and vbmeta_system.img untouched"),
+                    format!("lgsi {name}: skipped ({reason})"),
                 );
             }
+            message(
+                events,
+                MessageLevel::Info,
+                format!("lgsi: {} features toggled in system.img", applied.len(),),
+            );
+            let report_applied: Vec<ReportLgsiChange> = applied
+                .iter()
+                .map(|c| ReportLgsiChange {
+                    name: c.name.clone(),
+                    from: c.from,
+                    to: c.to,
+                })
+                .collect();
+            let report_skipped: Vec<ReportLgsiSkip> = skipped
+                .iter()
+                .map(|s| ReportLgsiSkip {
+                    name: s.name.clone(),
+                    reason: s.reason.to_string(),
+                })
+                .collect();
+            run.report.lgsi = Some(ReportLgsiRecord {
+                applied: report_applied,
+                skipped: report_skipped,
+                // `new_root_digest` is empty here (verity deferred); the
+                // deferred pass back-fills it after the single regen.
+                old_root_digest: old_root_digest.clone(),
+                new_root_digest: new_root_digest.clone(),
+            });
+            fuck_lgsi_applied = Some((old_root_digest, new_root_digest));
+            run.dirty_partitions
+                .insert("system".to_string(), system_path.clone());
         }
-        // The patch above invalidates vbmeta_system.img's existing
-        // signature. Make sure it ends up in the resign list even when an
-        // unrelated filter (e.g. --rollback) would otherwise have skipped
-        // it.
-        if fuck_lgsi_applied.is_some() {
-            ensure_image_in_resign_list(&mut images, out_dir, "vbmeta_system.img");
+        FuckLgsiOutcome::NotApplicable { reason } => {
+            message(
+                events,
+                MessageLevel::Warning,
+                format!("lgsi: skipped ({reason}); system.img and vbmeta_system.img untouched"),
+            );
         }
     }
-    feature_times.push(("lgsi".to_string(), feature_mark.elapsed().as_secs_f64()));
-    feature_mark = std::time::Instant::now();
-
-    if let Some(debloat_mode) = config.debloat.as_ref() {
-        run_debloat(
-            out_dir,
-            debloat_mode,
-            events,
-            &mut local_inode_cache,
-            &mut dirty_partitions,
-            &mut report,
-        )?;
+    // The patch above invalidates vbmeta_system.img's existing
+    // signature. Make sure it ends up in the resign list even when an
+    // unrelated filter (e.g. --rollback) would otherwise have skipped
+    // it.
+    if fuck_lgsi_applied.is_some() {
+        ensure_image_in_resign_list(&mut run.images, out_dir, "vbmeta_system.img");
     }
-    feature_times.push(("debloat".to_string(), feature_mark.elapsed().as_secs_f64()));
-    feature_mark = std::time::Instant::now();
+    Ok(())
+}
 
-    if !config.add_overlay.is_empty() {
-        run_add_overlay(
-            out_dir,
-            &config.add_overlay,
-            events,
-            &mut local_inode_cache,
-            &mut dirty_partitions,
-            &mut report,
-        )?;
+/// Apply every --plus `.dbp` document (dm-verity deferred) and record the
+/// outcome in the report.
+fn resign_plus<S>(run: &mut ResignRun<'_>, events: &mut S) -> anyhow::Result<()>
+where
+    S: EventSink + ?Sized,
+{
+    let out_dir = run.out_dir;
+    let config = run.config;
+    let effective_rollback = run.effective_rollback;
+
+    // Parse every .dbp up front so a malformed patch fails fast before
+    // any image is touched.
+    let mut docs: Vec<(String, crate::dbp::DbpDocument)> = Vec::with_capacity(config.plus.len());
+    for path in &config.plus {
+        let doc = crate::dbp::load_dbp(path)?;
+        let source = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("(unnamed)")
+            .to_string();
+        docs.push((source, doc));
     }
-    feature_times.push(("overlay".to_string(), feature_mark.elapsed().as_secs_f64()));
-    feature_mark = std::time::Instant::now();
 
-    if let Some(json_path) = config.add_spoof.as_deref() {
-        run_add_spoof(
-            out_dir,
-            json_path,
-            events,
-            &mut local_inode_cache,
-            &mut dirty_partitions,
-            &mut images,
-            &mut report,
-        )?;
-    }
-    feature_times.push(("spoof".to_string(), feature_mark.elapsed().as_secs_f64()));
-    feature_mark = std::time::Instant::now();
-
-    // --plus: apply external `.dbp` patches to files inside the partition
-    // images. Mutation-only here; each touched partition's dm-verity is
-    // regenerated once by the deferred pass below (coalesced with any
-    // --system-spl / --fuck-lgsi / --debloat edits) and its owning vbmeta
-    // re-signed by the resign loop.
-    if !config.plus.is_empty() {
-        // Parse every .dbp up front so a malformed patch fails fast before
-        // any image is touched.
-        let mut docs: Vec<(String, crate::dbp::DbpDocument)> =
-            Vec::with_capacity(config.plus.len());
-        for path in &config.plus {
-            let doc = crate::dbp::load_dbp(path)?;
-            let source = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("(unnamed)")
-                .to_string();
-            docs.push((source, doc));
+    // Apply every document's ops per partition in one pass. Grouping by
+    // target file keeps each APK read/unzip/recompress to a single pass
+    // even when several `.dbp` files touch the same file; per-document
+    // op counts are reconstructed from the landed flags.
+    let mut results_by_partition: BTreeMap<String, Vec<Vec<crate::dbp::DbpFileResult>>> =
+        BTreeMap::new();
+    let mut boot_partitions: BTreeMap<String, bool> = BTreeMap::new();
+    let doc_refs: Vec<&crate::dbp::DbpDocument> = docs.iter().map(|(_, doc)| doc).collect();
+    for partition in crate::dbp::referenced_partitions(doc_refs.iter().copied()) {
+        let img_name = format!("{partition}.img");
+        if !out_dir.join(&img_name).exists() {
+            continue;
         }
+        ensure_images_local(&mut run.local_inode_cache, out_dir, &[&img_name])?;
+        let img_path = out_dir.join(&img_name);
+        // A boot image ramdisk edit rewrites the image's own AVB hash
+        // descriptor, so verify and re-sign its still-valid VBMeta first;
+        // the resign loop re-authenticates it after.
+        let boot_image = crate::bootimg::is_boot_image(&img_path)?;
+        if boot_image {
+            prepare_vbmeta_mutation(
+                &img_name,
+                out_dir,
+                config,
+                effective_rollback,
+                &mut run.local_inode_cache,
+                &mut run.images,
+                &mut run.prepared_vbmeta,
+            )?;
+        }
+        let per_doc =
+            crate::dbp::apply_partition_ops(&img_path, &partition, doc_refs.iter().copied())?;
+        let modified = per_doc.iter().flatten().any(|r| r.ops_applied > 0);
+        // Hash-footer images (a boot image ramdisk edit) already carry
+        // their new digest; only hashtree images need the deferred pass.
+        if modified && crate::avb_descriptor::read_hashtree_params(&img_path, &partition)?.is_some()
+        {
+            run.dirty_partitions.insert(partition.clone(), img_path);
+        }
+        results_by_partition.insert(partition.clone(), per_doc);
+        boot_partitions.insert(partition, boot_image);
+    }
 
-        // Apply every document's ops per partition in one pass. Grouping by
-        // target file keeps each APK read/unzip/recompress to a single pass
-        // even when several `.dbp` files touch the same file; per-document
-        // op counts are reconstructed from the landed flags.
-        let mut results_by_partition: BTreeMap<String, Vec<Vec<crate::dbp::DbpFileResult>>> =
-            BTreeMap::new();
-        let mut boot_partitions: BTreeMap<String, bool> = BTreeMap::new();
-        let doc_refs: Vec<&crate::dbp::DbpDocument> = docs.iter().map(|(_, doc)| doc).collect();
-        for partition in crate::dbp::referenced_partitions(doc_refs.iter().copied()) {
+    let mut plus_patches: Vec<ReportPlusPatchRecord> = Vec::new();
+    for (doc_idx, (source, doc)) in docs.iter().enumerate() {
+        let mut file_records: Vec<ReportPlusFileRecord> = Vec::new();
+        let mut target_files_found = 0usize;
+        for partition in crate::dbp::referenced_partitions([doc]) {
             let img_name = format!("{partition}.img");
-            if !out_dir.join(&img_name).exists() {
+            let Some(per_doc) = results_by_partition.get(&partition) else {
+                message(
+                    events,
+                    MessageLevel::Warning,
+                    format!("patch {source}: {img_name} not found; skipped its ops"),
+                );
+                continue;
+            };
+            let results = &per_doc[doc_idx];
+            if results.is_empty() {
                 continue;
             }
-            ensure_images_local(&mut local_inode_cache, out_dir, &[&img_name])?;
-            let img_path = out_dir.join(&img_name);
-            // A boot image ramdisk edit rewrites the image's own AVB hash
-            // descriptor, so verify and re-sign its still-valid VBMeta first;
-            // the resign loop re-authenticates it after.
-            let boot_image = crate::bootimg::is_boot_image(&img_path)?;
-            if boot_image {
-                prepare_vbmeta_mutation(
-                    &img_name,
-                    out_dir,
-                    config,
-                    effective_rollback,
-                    &mut local_inode_cache,
-                    &mut images,
-                    &mut prepared_vbmeta,
-                )?;
-            }
-            let per_doc =
-                crate::dbp::apply_partition_ops(&img_path, &partition, doc_refs.iter().copied())?;
-            let modified = per_doc.iter().flatten().any(|r| r.ops_applied > 0);
-            // Hash-footer images (a boot image ramdisk edit) already carry
-            // their new digest; only hashtree images need the deferred pass.
-            if modified
-                && crate::avb_descriptor::read_hashtree_params(&img_path, &partition)?.is_some()
-            {
-                dirty_partitions.insert(partition.clone(), img_path);
-            }
-            results_by_partition.insert(partition.clone(), per_doc);
-            boot_partitions.insert(partition, boot_image);
-        }
-
-        let mut plus_patches: Vec<ReportPlusPatchRecord> = Vec::new();
-        for (doc_idx, (source, doc)) in docs.iter().enumerate() {
-            let mut file_records: Vec<ReportPlusFileRecord> = Vec::new();
-            let mut target_files_found = 0usize;
-            for partition in crate::dbp::referenced_partitions([doc]) {
-                let img_name = format!("{partition}.img");
-                let Some(per_doc) = results_by_partition.get(&partition) else {
+            let boot_image = boot_partitions.get(&partition).copied().unwrap_or(false);
+            for r in results {
+                if !r.target_found {
                     message(
                         events,
                         MessageLevel::Warning,
-                        format!("patch {source}: {img_name} not found; skipped its ops"),
+                        format!(
+                            "patch {source}: {partition}:{} not found; skipped {} ops",
+                            r.file, r.ops_skipped
+                        ),
                     );
                     continue;
-                };
-                let results = &per_doc[doc_idx];
-                if results.is_empty() {
-                    continue;
                 }
-                let boot_image = boot_partitions.get(&partition).copied().unwrap_or(false);
-                for r in results {
-                    if !r.target_found {
-                        message(
-                            events,
-                            MessageLevel::Warning,
-                            format!(
-                                "patch {source}: {partition}:{} not found; skipped {} ops",
-                                r.file, r.ops_skipped
-                            ),
-                        );
-                        continue;
-                    }
-                    target_files_found += 1;
-                    if r.ops_applied == 0 {
-                        message(
-                            events,
-                            MessageLevel::Warning,
-                            format!(
-                                "patch {source} -> {partition}:{}: 0 applied, {} skipped (no exact site)",
-                                r.file, r.ops_skipped
-                            ),
-                        );
-                    } else {
-                        let avb = if boot_image {
-                            "hash descriptor updated"
-                        } else {
-                            "verity deferred"
-                        };
-                        message(
-                            events,
-                            MessageLevel::Info,
-                            format!(
-                                "patch {source} -> {partition}:{}: {} applied, {} skipped ({avb})",
-                                r.file, r.ops_applied, r.ops_skipped
-                            ),
-                        );
-                    }
-                    file_records.push(ReportPlusFileRecord {
-                        partition: partition.clone(),
-                        file: r.file.clone(),
-                        ops_applied: r.ops_applied,
-                        ops_skipped: r.ops_skipped,
-                        patched_entries: r.patched_entries.clone(),
-                    });
-                }
-            }
-            if file_records.iter().all(|file| file.ops_applied == 0) {
-                let reason = if target_files_found == 0 {
-                    "matched no target files"
+                target_files_found += 1;
+                if r.ops_applied == 0 {
+                    message(
+                        events,
+                        MessageLevel::Warning,
+                        format!(
+                            "patch {source} -> {partition}:{}: 0 applied, {} skipped (no exact site)",
+                            r.file, r.ops_skipped
+                        ),
+                    );
                 } else {
-                    "found its target files, but applied no operations (no exact site or refused by safety validation)"
-                };
-                message(
-                    events,
-                    MessageLevel::Warning,
-                    format!("patch {source}: {} {reason}; images untouched", doc.name,),
-                );
+                    let avb = if boot_image {
+                        "hash descriptor updated"
+                    } else {
+                        "verity deferred"
+                    };
+                    message(
+                        events,
+                        MessageLevel::Info,
+                        format!(
+                            "patch {source} -> {partition}:{}: {} applied, {} skipped ({avb})",
+                            r.file, r.ops_applied, r.ops_skipped
+                        ),
+                    );
+                }
+                file_records.push(ReportPlusFileRecord {
+                    partition: partition.clone(),
+                    file: r.file.clone(),
+                    ops_applied: r.ops_applied,
+                    ops_skipped: r.ops_skipped,
+                    patched_entries: r.patched_entries.clone(),
+                });
             }
-            plus_patches.push(ReportPlusPatchRecord {
-                name: doc.name.clone(),
-                source: source.clone(),
-                files: file_records,
-            });
         }
-        if !plus_patches.is_empty() {
-            report.plus = Some(ReportPlusRecord {
-                patches: plus_patches,
-                // Back-filled by the deferred verity pass below.
-                verity: Vec::new(),
-            });
+        if file_records.iter().all(|file| file.ops_applied == 0) {
+            let reason = if target_files_found == 0 {
+                "matched no target files"
+            } else {
+                "found its target files, but applied no operations (no exact site or refused by safety validation)"
+            };
+            message(
+                events,
+                MessageLevel::Warning,
+                format!("patch {source}: {} {reason}; images untouched", doc.name,),
+            );
         }
+        plus_patches.push(ReportPlusPatchRecord {
+            name: doc.name.clone(),
+            source: source.clone(),
+            files: file_records,
+        });
     }
-    feature_times.push(("plus".to_string(), feature_mark.elapsed().as_secs_f64()));
-    feature_mark = std::time::Instant::now();
+    if !plus_patches.is_empty() {
+        run.report.plus = Some(ReportPlusRecord {
+            patches: plus_patches,
+            // Back-filled by the deferred verity pass below.
+            verity: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+fn resign_deferred_verity<S>(run: &mut ResignRun<'_>, events: &mut S) -> anyhow::Result<()>
+where
+    S: EventSink + ?Sized,
+{
+    let out_dir = run.out_dir;
+    let config = run.config;
+    let effective_rollback = run.effective_rollback;
 
     // Deferred dm-verity: regenerate each mutated partition's hash tree exactly
     // once (coalescing --system-spl / --fuck-lgsi / --debloat that touched the
@@ -3589,13 +3750,13 @@ where
     // vbmeta, and back-fill the report entries that record a verity change.
     // Signed owning VBMeta images are verified/re-signed before their first
     // descriptor write, then authenticated after all writes in the main loop.
-    for (partition, image_path) in &dirty_partitions {
+    for (partition, image_path) in &run.dirty_partitions {
         let partition_verity_started = std::time::Instant::now();
         let Some(finalized) = finalize_partition_verity(events, out_dir, partition, image_path)?
         else {
             continue;
         };
-        feature_times.push((
+        run.feature_times.push((
             format!("verity:{partition}"),
             partition_verity_started.elapsed().as_secs_f64(),
         ));
@@ -3610,9 +3771,9 @@ where
                 out_dir,
                 config,
                 effective_rollback,
-                &mut local_inode_cache,
-                &mut images,
-                &mut prepared_vbmeta,
+                &mut run.local_inode_cache,
+                &mut run.images,
+                &mut run.prepared_vbmeta,
             )?;
             crate::avb_descriptor::patch_hashtree_root_digest(
                 &out_dir.join(&patch.image_name),
@@ -3621,12 +3782,12 @@ where
             )?;
         }
         if partition == "system" {
-            if let Some(lgsi) = report.lgsi.as_mut() {
+            if let Some(lgsi) = run.report.lgsi.as_mut() {
                 lgsi.old_root_digest = old_hex.clone();
                 lgsi.new_root_digest = new_hex.clone();
             }
         }
-        if let Some(plus) = report.plus.as_mut() {
+        if let Some(plus) = run.report.plus.as_mut() {
             let touched = plus.patches.iter().any(|p| {
                 p.files
                     .iter()
@@ -3637,7 +3798,7 @@ where
                     .push((partition.clone(), old_hex.clone(), new_hex.clone()));
             }
         }
-        if let Some(debloat) = report.debloat.as_mut() {
+        if let Some(debloat) = run.report.debloat.as_mut() {
             for p in debloat.partitions.iter_mut() {
                 if p.partition == *partition {
                     p.old_root_digest = old_hex.clone();
@@ -3645,51 +3806,60 @@ where
                 }
             }
         }
-        if let Some(overlay) = report.overlay.as_mut()
+        if let Some(overlay) = run.report.overlay.as_mut()
             && overlay.partition == *partition
         {
             overlay.old_root_digest = old_hex.clone();
             overlay.new_root_digest = new_hex.clone();
         }
-        if let Some(spoof) = report.spoof.as_mut()
+        if let Some(spoof) = run.report.spoof.as_mut()
             && spoof.partition == *partition
         {
             spoof.old_root_digest = old_hex.clone();
             spoof.new_root_digest = new_hex.clone();
         }
     }
-    feature_times.push(("verity".to_string(), feature_mark.elapsed().as_secs_f64()));
-    feature_mark = std::time::Instant::now();
+    Ok(())
+}
 
-    let mut boot_spl_applied: Option<(String, String)> = None;
-    if let Some(new_spl) = config.boot_spl.as_deref() {
-        validate_spl_format(new_spl)?;
-        let boot_image_in_images = images.iter().any(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n == "boot.img")
-                .unwrap_or(false)
-        });
-        if !boot_image_in_images {
-            return Err(anyhow::anyhow!(
-                "--boot-spl requested but boot.img was not found under {}",
-                input.display()
-            ));
-        }
-        ensure_images_local(&mut local_inode_cache, out_dir, &["boot.img"])?;
+/// Check that --boot-spl has a boot.img to patch and make it private before
+/// the resign loop writes it.
+fn prepare_resign_boot_spl(
+    run: &mut ResignRun<'_>,
+    input: &Path,
+    new_spl: &str,
+) -> anyhow::Result<()> {
+    validate_spl_format(new_spl)?;
+    let boot_image_in_images = run.images.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n == "boot.img")
+            .unwrap_or(false)
+    });
+    if !boot_image_in_images {
+        return Err(anyhow::anyhow!(
+            "--boot-spl requested but boot.img was not found under {}",
+            input.display()
+        ));
     }
+    ensure_images_local(&mut run.local_inode_cache, run.out_dir, &["boot.img"])?;
+    Ok(())
+}
 
-    // Detect a key change between the OEM signing key already on the
-    // partitions and the key the resign loop is about to substitute in.
-    // The bootloader (e.g. abl.elf on TB322 / SDM-class devices) only
-    // verifies signatures against keys it was built with; a key change
-    // therefore usually requires also flashing an abl.elf that accepts
-    // the new key, otherwise the device refuses to boot. Capture both
-    // sha1s now so we can emit a single warning at the end of the
-    // resign stage without having to revisit every image.
-    let new_key_pubkey_sha1 = avbtool_rs::crypto::load_key_from_spec(&config.key)
-        .ok()
-        .map(|k| k.public_key_sha1());
+/// The resign loop. Returns `(resigned_count, skipped_unsigned_count)`.
+fn resign_images<S>(
+    run: &mut ResignRun<'_>,
+    vendor_spl_applied: &Option<(String, String)>,
+    system_spl_applied: &Option<(String, String)>,
+    events: &mut S,
+) -> anyhow::Result<(usize, usize)>
+where
+    S: EventSink + ?Sized,
+{
+    let out_dir = run.out_dir;
+    let config = run.config;
+    let effective_rollback = run.effective_rollback;
+    let mut boot_spl_applied: Option<(String, String)> = None;
 
     let mut resigned_count = 0usize;
     let mut skipped_unsigned_count = 0usize;
@@ -3706,7 +3876,7 @@ where
     // cannot be answered cheaply, so this copies every image once; doing it
     // one image at a time would serialise the copy ahead of the signing loop.
     let inode_started = std::time::Instant::now();
-    materialize_local_inodes_parallel(&images, out_dir, &mut local_inode_cache)?;
+    materialize_local_inodes_parallel(&run.images, out_dir, &mut run.local_inode_cache)?;
     message(
         events,
         MessageLevel::Info,
@@ -3716,7 +3886,7 @@ where
         ),
     );
 
-    for (index, path) in images.iter().enumerate() {
+    for (index, path) in run.images.iter().enumerate() {
         let filename = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -3726,42 +3896,43 @@ where
         let out_path = out_dir.join(&filename);
         // Every resign write must hit a private inode. The boot SPL update now
         // runs after the dependency verifies and re-signs the original image.
-        local_inode_cache.ensure(&out_path)?;
+        run.local_inode_cache.ensure(&out_path)?;
 
         let mut boot_spl_outcome = None;
-        let result: anyhow::Result<_> = if let Some(prepared) = prepared_vbmeta.remove(&filename) {
-            prepared.finish()
-        } else if filename == "boot.img"
-            && let Some(new_spl) = config.boot_spl.as_deref()
-        {
-            resign_image_with_security_patch(
-                &out_path,
-                &config.key,
-                config.algorithm.as_deref(),
-                config.force,
-                effective_rollback,
-                new_spl,
-            )
-            .map(|outcome| {
-                boot_spl_outcome = Some(outcome.spl);
-                outcome.resign
-            })
-        } else {
-            avbtool_rs::resign::resign_image_with_options(
-                &out_path,
-                &config.key,
-                config.algorithm.as_deref(),
-                config.force,
-                effective_rollback,
-                false,
-            )
-            .map_err(anyhow::Error::from)
-        };
+        let result: anyhow::Result<_> =
+            if let Some(prepared) = run.prepared_vbmeta.remove(&filename) {
+                prepared.finish()
+            } else if filename == "boot.img"
+                && let Some(new_spl) = config.boot_spl.as_deref()
+            {
+                resign_image_with_security_patch(
+                    &out_path,
+                    &config.key,
+                    config.algorithm.as_deref(),
+                    config.force,
+                    effective_rollback,
+                    new_spl,
+                )
+                .map(|outcome| {
+                    boot_spl_outcome = Some(outcome.spl);
+                    outcome.resign
+                })
+            } else {
+                avbtool_rs::resign::resign_image_with_options(
+                    &out_path,
+                    &config.key,
+                    config.algorithm.as_deref(),
+                    config.force,
+                    effective_rollback,
+                    false,
+                )
+                .map_err(anyhow::Error::from)
+            };
 
         match result.with_context(|| format!("Failed to resign {}", filename))? {
             avbtool_rs::resign::ResignOutcome::Resigned => {
                 resigned_count += 1;
-                report.resigned_images.push(filename.clone());
+                run.report.resigned_images.push(filename.clone());
                 let algorithm = resign_algorithm
                     .as_deref()
                     .map(|name| format!(" ({name})"))
@@ -3772,7 +3943,7 @@ where
                     format!(
                         "resign [{}/{}] {}: signed{}",
                         index + 1,
-                        images.len(),
+                        run.images.len(),
                         filename,
                         algorithm
                     ),
@@ -3792,7 +3963,7 @@ where
                     format!(
                         "resign [{}/{}] {}: skipped (AVB NONE{})",
                         index + 1,
-                        images.len(),
+                        run.images.len(),
                         filename,
                         hint
                     ),
@@ -3801,94 +3972,146 @@ where
         }
 
         if let Some(outcome) = boot_spl_outcome {
-            match outcome {
-                BootSplPatchOutcome::Patched { old, new } => {
-                    message(
-                        events,
-                        MessageLevel::Info,
-                        format!("resign boot.img: {} {} -> {}", BOOT_SPL_PROPERTY, old, new),
-                    );
-                    report.boot_spl = Some(ReportSplRecord {
-                        property: BOOT_SPL_PROPERTY.to_string(),
-                        from: Some(old.clone()),
-                        to: new.clone(),
-                        applied: true,
-                        reason: String::new(),
-                    });
-                    boot_spl_applied = Some((old, new));
-                }
-                BootSplPatchOutcome::SkippedNotNewer { old, requested } => {
-                    message(
-                        events,
-                        MessageLevel::Warning,
-                        format!(
-                            "resign boot.img: {} unchanged (requested {}, current {}); image re-signed",
-                            BOOT_SPL_PROPERTY, requested, old
-                        ),
-                    );
-                    report.boot_spl = Some(ReportSplRecord {
-                        property: BOOT_SPL_PROPERTY.to_string(),
-                        from: Some(old.clone()),
-                        to: requested.clone(),
-                        applied: false,
-                        reason: format!("requested {requested} is not newer than current {old}"),
-                    });
-                }
-                BootSplPatchOutcome::NotFound => {
+            record_boot_spl_outcome(outcome, &mut run.report, &mut boot_spl_applied, events)?;
+        }
+
+        verify_resigned_image(
+            &filename,
+            &out_path,
+            effective_rollback,
+            &boot_spl_applied,
+            vendor_spl_applied,
+            system_spl_applied,
+        )?;
+    }
+    Ok((resigned_count, skipped_unsigned_count))
+}
+
+fn record_boot_spl_outcome<S>(
+    outcome: BootSplPatchOutcome,
+    report: &mut PipelineReport,
+    boot_spl_applied: &mut Option<(String, String)>,
+    events: &mut S,
+) -> anyhow::Result<()>
+where
+    S: EventSink + ?Sized,
+{
+    match outcome {
+        BootSplPatchOutcome::Patched { old, new } => {
+            message(
+                events,
+                MessageLevel::Info,
+                format!("resign boot.img: {} {} -> {}", BOOT_SPL_PROPERTY, old, new),
+            );
+            report.boot_spl = Some(ReportSplRecord {
+                property: BOOT_SPL_PROPERTY.to_string(),
+                from: Some(old.clone()),
+                to: new.clone(),
+                applied: true,
+                reason: String::new(),
+            });
+            *boot_spl_applied = Some((old, new));
+        }
+        BootSplPatchOutcome::SkippedNotNewer { old, requested } => {
+            message(
+                events,
+                MessageLevel::Warning,
+                format!(
+                    "resign boot.img: {} unchanged (requested {}, current {}); image re-signed",
+                    BOOT_SPL_PROPERTY, requested, old
+                ),
+            );
+            report.boot_spl = Some(ReportSplRecord {
+                property: BOOT_SPL_PROPERTY.to_string(),
+                from: Some(old.clone()),
+                to: requested.clone(),
+                applied: false,
+                reason: format!("requested {requested} is not newer than current {old}"),
+            });
+        }
+        BootSplPatchOutcome::NotFound => {
+            return Err(anyhow::anyhow!(
+                "boot.img has no {} property descriptor; cannot apply --boot-spl",
+                BOOT_SPL_PROPERTY
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Post-resign verification of one image: rollback index and every SPL the
+/// stage changed.
+fn verify_resigned_image(
+    filename: &str,
+    out_path: &Path,
+    effective_rollback: Option<u64>,
+    boot_spl_applied: &Option<(String, String)>,
+    vendor_spl_applied: &Option<(String, String)>,
+    system_spl_applied: &Option<(String, String)>,
+) -> anyhow::Result<()> {
+    if let Some(expected_ri) = effective_rollback {
+        let actual_ri = read_rollback_index(out_path)
+            .with_context(|| format!("Failed to re-read rollback_index from {}", filename))?;
+        if actual_ri != expected_ri {
+            return Err(anyhow::anyhow!(
+                "Post-resign verification failed for {}: rollback_index is {} but expected {}",
+                filename,
+                actual_ri,
+                expected_ri
+            ));
+        }
+    }
+
+    if let Some((_, expected_spl)) = boot_spl_applied {
+        if filename == "boot.img" {
+            let actual = crate::boot_spl::read_security_patch(out_path)
+                .with_context(|| format!("Failed to re-read boot SPL from {}", filename))?;
+            match actual.as_deref() {
+                Some(value) if value == expected_spl => {}
+                other => {
                     return Err(anyhow::anyhow!(
-                        "boot.img has no {} property descriptor; cannot apply --boot-spl",
-                        BOOT_SPL_PROPERTY
+                        "Post-resign verification failed for {}: {} is {:?} but expected {:?}",
+                        filename,
+                        BOOT_SPL_PROPERTY,
+                        other,
+                        expected_spl
                     ));
                 }
             }
         }
-
-        if let Some(expected_ri) = effective_rollback {
-            let actual_ri = read_rollback_index(&out_path)
-                .with_context(|| format!("Failed to re-read rollback_index from {}", filename))?;
-            if actual_ri != expected_ri {
-                return Err(anyhow::anyhow!(
-                    "Post-resign verification failed for {}: rollback_index is {} but expected {}",
-                    filename,
-                    actual_ri,
-                    expected_ri
-                ));
-            }
-        }
-
-        if let Some((_, ref expected_spl)) = boot_spl_applied {
-            if filename == "boot.img" {
-                let actual = crate::boot_spl::read_security_patch(&out_path)
-                    .with_context(|| format!("Failed to re-read boot SPL from {}", filename))?;
-                match actual.as_deref() {
-                    Some(value) if value == expected_spl => {}
-                    other => {
-                        return Err(anyhow::anyhow!(
-                            "Post-resign verification failed for {}: {} is {:?} but expected {:?}",
-                            filename,
-                            BOOT_SPL_PROPERTY,
-                            other,
-                            expected_spl
-                        ));
-                    }
-                }
-            }
-        }
-
-        if let Some((_, expected_spl)) = &vendor_spl_applied {
-            verify_ext_spl_after_resign(&VENDOR_SPL_STEP, &filename, &out_path, expected_spl)?;
-        }
-
-        if let Some((_, expected_spl)) = &system_spl_applied {
-            verify_ext_spl_after_resign(&SYSTEM_SPL_STEP, &filename, &out_path, expected_spl)?;
-        }
     }
-    feature_times.push(("sign".to_string(), feature_mark.elapsed().as_secs_f64()));
 
-    if !prepared_vbmeta.is_empty() {
+    if let Some((_, expected_spl)) = vendor_spl_applied {
+        verify_ext_spl_after_resign(&VENDOR_SPL_STEP, filename, out_path, expected_spl)?;
+    }
+
+    if let Some((_, expected_spl)) = system_spl_applied {
+        verify_ext_spl_after_resign(&SYSTEM_SPL_STEP, filename, out_path, expected_spl)?;
+    }
+    Ok(())
+}
+
+/// Close out the resign stage: check every prepared VBMeta was finalized,
+/// summarize, warn on a key change, write the report and the timing
+/// breakdown.
+fn finish_resign_report<S>(
+    run: &mut ResignRun<'_>,
+    resigned_count: usize,
+    skipped_unsigned_count: usize,
+    original_key_pubkey_sha1: Option<String>,
+    new_key_pubkey_sha1: Option<String>,
+    events: &mut S,
+) -> anyhow::Result<()>
+where
+    S: EventSink + ?Sized,
+{
+    let out_dir = run.out_dir;
+    let report = &mut run.report;
+
+    if !run.prepared_vbmeta.is_empty() {
         return Err(anyhow::anyhow!(
             "prepared VBMeta image(s) were not finalized by the resign loop: {}",
-            prepared_vbmeta
+            run.prepared_vbmeta
                 .keys()
                 .cloned()
                 .collect::<Vec<_>>()
@@ -3896,7 +4119,7 @@ where
         ));
     }
 
-    if let Some(ri) = effective_rollback {
+    if let Some(ri) = run.effective_rollback {
         message(
             events,
             MessageLevel::Info,
@@ -3904,7 +4127,7 @@ where
                 "resign: rollback index reset to {} ({} images re-signed: {})",
                 format_unix_timestamp_utc(ri),
                 resigned_count,
-                images
+                run.images
                     .iter()
                     .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
                     .collect::<Vec<_>>()
@@ -3967,7 +4190,8 @@ where
         }
     }
 
-    let feature_summary = feature_times
+    let feature_summary = run
+        .feature_times
         .iter()
         .map(|(name, seconds)| format!("{name} {seconds:.1}s"))
         .collect::<Vec<_>>()
@@ -3979,14 +4203,6 @@ where
             format!("resign: breakdown: {feature_summary}"),
         );
     }
-    message(
-        events,
-        MessageLevel::Info,
-        format!("resign: {:.1}s", resign_started.elapsed().as_secs_f64()),
-    );
-    events.emit(ProgressEvent::StageCompleted {
-        stage: StageKind::Resign,
-    });
     Ok(())
 }
 
