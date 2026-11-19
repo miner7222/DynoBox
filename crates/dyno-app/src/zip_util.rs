@@ -243,11 +243,7 @@ mod tests {
     #[test]
     fn parse_zip_central_directory_survives_mutated_input() {
         let seed = stored_zip(&[
-            (
-                "classes.dex",
-                b"dex
-035 payload",
-            ),
+            ("classes.dex", b"dex\n035\0payload"),
             ("res/a.xml", b"<a/>"),
         ]);
         let layout = parse_zip_central_directory(&seed).unwrap();
