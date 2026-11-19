@@ -142,6 +142,10 @@ impl<'a> BufferPuffReader<'a> {
             }
             let distance = read_be_u16(&self.input[self.index..self.index + 2]);
             self.index += 2;
+            // Puff stores `distance - 1`; deflate caps distances at 32768.
+            if distance > 32767 {
+                return Err(tool_error("Puff len/dist distance out of range"));
+            }
             return Ok(PuffData::LenDist {
                 length: length as u16,
                 distance: distance + 1,
@@ -1702,7 +1706,8 @@ pub fn apply_puffpatch<R: Read, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::{
-        BitExtent, ByteExtent, apply_puffpatch_bytes, build_stream_layout, huff_stream, puff_stream,
+        BitExtent, BufferPuffReader, ByteExtent, PuffReaderState, apply_puffpatch_bytes,
+        build_stream_layout, huff_stream, puff_stream,
     };
 
     const DEFLATES_SAMPLE1: &[u8] = &[
@@ -1785,6 +1790,14 @@ mod tests {
             huff_stream(PUFFS_SAMPLE1, &layout).unwrap(),
             DEFLATES_SAMPLE1
         );
+    }
+
+    #[test]
+    fn puff_reader_rejects_out_of_range_distance() {
+        let input = [0x80, 0xFF, 0xFF];
+        let mut reader = BufferPuffReader::new(&input);
+        reader.state = PuffReaderState::ReadingLenDist;
+        assert!(reader.get_next().is_err());
     }
 
     #[test]
