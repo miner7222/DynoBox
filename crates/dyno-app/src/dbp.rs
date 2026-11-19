@@ -578,623 +578,811 @@ pub fn load_dbp(path: &Path) -> Result<DbpDocument> {
     }
     for op in &doc.ops {
         let bail = |msg: String| anyhow!("{}: patch `{}`: {msg}", path.display(), doc.name);
-        if !partition_name_is_safe(op.partition()) {
+        validate_op(op, &bail)?;
+    }
+    resolve_ota_certs(path, &mut doc)?;
+    Ok(doc)
+}
+
+/// Validate the shared fields of one op, then its kind-specific fields.
+fn validate_op(op: &DbpOp, bail: &dyn Fn(String) -> anyhow::Error) -> Result<()> {
+    if !partition_name_is_safe(op.partition()) {
+        return Err(bail(format!(
+            "unsafe partition name `{}` (expected a bare name like `system`)",
+            op.partition()
+        )));
+    }
+    if !file_path_is_safe(op.file()) {
+        return Err(bail(format!(
+            "unsafe file path `{}` (must be relative to the image root, no `..`)",
+            op.file()
+        )));
+    }
+    match op {
+        DbpOp::MethodConstBool { proto, .. } | DbpOp::InvokeConstBool { proto, .. } => {
+            validate_method_proto(proto, "Z", "boolean (`Z`)", bail)?;
+        }
+        DbpOp::MethodConstInt { proto, .. } | DbpOp::InvokeConstInt { proto, .. } => {
+            validate_method_proto(proto, "I", "integer (`I`)", bail)?;
+        }
+        DbpOp::MethodConstString { proto, value, .. } => {
+            validate_method_const_string(proto, value, bail)?
+        }
+        DbpOp::MethodNop { proto, .. } => {
+            validate_method_proto(proto, "V", "void (`V`)", bail)?;
+        }
+        DbpOp::MethodCodePatch {
+            class,
+            method,
+            proto,
+            symbols,
+            replacements,
+            ..
+        } => validate_method_code_patch(class, method, proto, symbols, replacements, bail)?,
+        DbpOp::MethodCodeRedirect {
+            class,
+            method,
+            proto,
+            donor_class,
+            donor_method,
+            donor_proto,
+            ..
+        } => validate_method_code_redirect(
+            class,
+            method,
+            proto,
+            donor_class,
+            donor_method,
+            donor_proto,
+            bail,
+        )?,
+        DbpOp::PreferenceControllerHide {
+            class,
+            preference_key,
+            preference_field,
+            ..
+        } => validate_preference_controller_hide(class, preference_key, preference_field, bail)?,
+        DbpOp::ResourceBool { resource, .. } => validate_resource_bool(resource, bail)?,
+        DbpOp::ResourceDimen { resource, dp, .. } => validate_resource_dimen(resource, *dp, bail)?,
+        DbpOp::OtaCert { cert, .. } => validate_ota_cert(cert, bail)?,
+        DbpOp::TextReplace { from, to, .. } => validate_text_replace(from, to, bail)?,
+        DbpOp::ZipEntryReplace {
+            entries, payload, ..
+        } => validate_zip_entry_replace(entries, payload, bail)?,
+        DbpOp::LayoutCollapse {
+            node_id, expected, ..
+        } => validate_layout_collapse(*node_id, *expected, bail)?,
+        DbpOp::LayoutBackground {
+            node_id,
+            drawable,
+            expected,
+            ..
+        } => validate_layout_background(*node_id, *drawable, *expected, bail)?,
+        DbpOp::LayoutIntAttribute {
+            node_id,
+            attribute,
+            expected,
+            ..
+        } => validate_layout_int_attribute(*node_id, attribute, *expected, bail)?,
+        DbpOp::PermissionProtection { permission, .. } => {
+            validate_permission_protection(permission, bail)?
+        }
+        DbpOp::FieldConstBool {
+            scan_class,
+            scan_method,
+            target_class,
+            target_field,
+            ..
+        } => validate_field_const_bool(scan_class, scan_method, target_class, target_field, bail)?,
+        DbpOp::IntentActionBroadcast {
+            from_action,
+            to_action,
+            ..
+        } => validate_intent_action_broadcast(from_action, to_action, bail)?,
+        DbpOp::MethodBroadcastFinish {
+            class,
+            method,
+            proto,
+            super_class,
+            action,
+            ..
+        } => validate_method_broadcast_finish(class, method, proto, super_class, action, bail)?,
+        DbpOp::FragmentHide { class, method, .. } => validate_fragment_hide(class, method, bail)?,
+        DbpOp::NopInvoke {
+            scan_class,
+            scan_method,
+            target_class,
+            proto,
+            anchor_string,
+            anchor_int,
+            ..
+        } => validate_nop_invoke(
+            scan_class,
+            scan_method,
+            target_class,
+            proto,
+            anchor_string,
+            anchor_int,
+            bail,
+        )?,
+        DbpOp::ForceViewGone {
+            scan_class,
+            scan_method,
+            view_ids,
+            scratch_reg,
+            ..
+        } => validate_force_view_gone(scan_class, scan_method, view_ids, *scratch_reg, bail)?,
+        DbpOp::RemoteviewsHide {
+            scan_class,
+            scan_method,
+            rv_reg,
+            scratch_reg,
+            ..
+        } => validate_remoteviews_hide(scan_class, scan_method, *rv_reg, *scratch_reg, bail)?,
+    }
+    Ok(())
+}
+
+/// Validate one `method_const_string` op.
+fn validate_method_const_string(
+    proto: &str,
+    value: &str,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    validate_method_proto(
+        proto,
+        "Ljava/lang/String;",
+        "string (`Ljava/lang/String;`)",
+        bail,
+    )?;
+    if value.is_empty() {
+        return Err(bail(
+            "method_const_string `value` must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `resource_bool` op.
+fn validate_resource_bool(resource: &str, bail: &dyn Fn(String) -> anyhow::Error) -> Result<()> {
+    if !resource_name_is_safe(resource) {
+        return Err(bail(format!(
+            "unsafe resource name `{resource}` (expected an Android resource entry name)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate one `resource_dimen` op.
+fn validate_resource_dimen(
+    resource: &str,
+    dp: i32,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if !resource_name_is_safe(resource) {
+        return Err(bail(format!(
+            "unsafe resource name `{resource}` (expected an Android resource entry name)"
+        )));
+    }
+    if !(0..=0x00ff_ffff).contains(&dp) {
+        return Err(bail(format!(
+            "resource dimension `{resource}` value {dp}dp out of range (0..=16777215)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate one `ota_cert` op.
+fn validate_ota_cert(cert: &str, bail: &dyn Fn(String) -> anyhow::Error) -> Result<()> {
+    if cert.trim().is_empty() {
+        return Err(bail(
+            "ota_cert `cert` must name a certificate file".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `text_replace` op.
+fn validate_text_replace(
+    from: &str,
+    to: &str,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if from.is_empty() {
+        return Err(bail("text_replace `from` must not be empty".to_string()));
+    }
+    if from.len() != to.len() {
+        return Err(bail(format!(
+            "text_replace `from` and `to` must have identical byte length ({} != {})",
+            from.len(),
+            to.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Validate one `method_code_patch` op.
+fn validate_method_code_patch(
+    class: &str,
+    method: &str,
+    proto: &str,
+    symbols: &[DbpCodeSymbol],
+    replacements: &[DbpCodeReplacement],
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if !class_descriptor_is_valid(class) {
+        return Err(bail(format!(
+            "method_code_patch `class` must be a JVM descriptor like `Lcom/x/Y;`, got `{class}`"
+        )));
+    }
+    if method.is_empty() {
+        return Err(bail(
+            "method_code_patch `method` must not be empty".to_string(),
+        ));
+    }
+    if !full_method_descriptor_is_valid(proto) {
+        return Err(bail(format!(
+            "method_code_patch `proto` is not a valid JVM descriptor: `{proto}`"
+        )));
+    }
+    if replacements.is_empty() {
+        return Err(bail(
+            "method_code_patch requires at least one `replacement`".to_string(),
+        ));
+    }
+
+    let symbol_by_name = validate_code_symbols(symbols, bail)?;
+    validate_code_replacements(symbols, replacements, &symbol_by_name, bail)
+}
+
+/// Validate each `method_code_patch` symbol and index them by name.
+fn validate_code_symbols<'a>(
+    symbols: &'a [DbpCodeSymbol],
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<BTreeMap<&'a str, &'a DbpCodeSymbol>> {
+    let mut symbol_by_name = BTreeMap::new();
+    for symbol in symbols {
+        if !symbol_name_is_valid(symbol.name()) {
             return Err(bail(format!(
-                "unsafe partition name `{}` (expected a bare name like `system`)",
-                op.partition()
+                "method_code_patch has invalid symbol name `{}`",
+                symbol.name()
             )));
         }
-        if !file_path_is_safe(op.file()) {
+        if symbol_by_name.insert(symbol.name(), symbol).is_some() {
             return Err(bail(format!(
-                "unsafe file path `{}` (must be relative to the image root, no `..`)",
-                op.file()
+                "method_code_patch has duplicate symbol `{}`",
+                symbol.name()
             )));
         }
-        match op {
-            DbpOp::MethodConstBool { proto, .. } | DbpOp::InvokeConstBool { proto, .. } => {
-                validate_method_proto(proto, "Z", "boolean (`Z`)", &bail)?;
-            }
-            DbpOp::MethodConstInt { proto, .. } | DbpOp::InvokeConstInt { proto, .. } => {
-                validate_method_proto(proto, "I", "integer (`I`)", &bail)?;
-            }
-            DbpOp::MethodConstString { proto, value, .. } => {
-                validate_method_proto(
-                    proto,
-                    "Ljava/lang/String;",
-                    "string (`Ljava/lang/String;`)",
-                    &bail,
-                )?;
-                if value.is_empty() {
-                    return Err(bail(
-                        "method_const_string `value` must not be empty".to_string(),
-                    ));
+        match symbol {
+            DbpCodeSymbol::String { value, .. } => {
+                if value.contains('\0') {
+                    return Err(bail(format!(
+                        "method_code_patch symbol `{}` contains an unsupported NUL",
+                        symbol.name()
+                    )));
                 }
             }
-            DbpOp::MethodNop { proto, .. } => {
-                validate_method_proto(proto, "V", "void (`V`)", &bail)?;
+            DbpCodeSymbol::Type { descriptor, .. } => {
+                if !field_descriptor_is_valid(descriptor) {
+                    return Err(bail(format!(
+                        "method_code_patch symbol `{}` has invalid type descriptor `{descriptor}`",
+                        symbol.name()
+                    )));
+                }
             }
-            DbpOp::MethodCodePatch {
+            DbpCodeSymbol::Field {
+                class, field, ty, ..
+            } => {
+                if !class_descriptor_is_valid(class)
+                    || field.is_empty()
+                    || !field_descriptor_is_valid(ty)
+                {
+                    return Err(bail(format!(
+                        "method_code_patch symbol `{}` has an invalid field descriptor",
+                        symbol.name()
+                    )));
+                }
+            }
+            DbpCodeSymbol::Method {
                 class,
                 method,
                 proto,
-                symbols,
-                replacements,
                 ..
             } => {
-                if !class_descriptor_is_valid(class) {
-                    return Err(bail(format!(
-                        "method_code_patch `class` must be a JVM descriptor like `Lcom/x/Y;`, got `{class}`"
-                    )));
-                }
-                if method.is_empty() {
-                    return Err(bail(
-                        "method_code_patch `method` must not be empty".to_string(),
-                    ));
-                }
-                if !full_method_descriptor_is_valid(proto) {
-                    return Err(bail(format!(
-                        "method_code_patch `proto` is not a valid JVM descriptor: `{proto}`"
-                    )));
-                }
-                if replacements.is_empty() {
-                    return Err(bail(
-                        "method_code_patch requires at least one `replacement`".to_string(),
-                    ));
-                }
-
-                let mut symbol_by_name = BTreeMap::new();
-                for symbol in symbols {
-                    if !symbol_name_is_valid(symbol.name()) {
-                        return Err(bail(format!(
-                            "method_code_patch has invalid symbol name `{}`",
-                            symbol.name()
-                        )));
-                    }
-                    if symbol_by_name.insert(symbol.name(), symbol).is_some() {
-                        return Err(bail(format!(
-                            "method_code_patch has duplicate symbol `{}`",
-                            symbol.name()
-                        )));
-                    }
-                    match symbol {
-                        DbpCodeSymbol::String { value, .. } => {
-                            if value.contains('\0') {
-                                return Err(bail(format!(
-                                    "method_code_patch symbol `{}` contains an unsupported NUL",
-                                    symbol.name()
-                                )));
-                            }
-                        }
-                        DbpCodeSymbol::Type { descriptor, .. } => {
-                            if !field_descriptor_is_valid(descriptor) {
-                                return Err(bail(format!(
-                                    "method_code_patch symbol `{}` has invalid type descriptor `{descriptor}`",
-                                    symbol.name()
-                                )));
-                            }
-                        }
-                        DbpCodeSymbol::Field {
-                            class, field, ty, ..
-                        } => {
-                            if !class_descriptor_is_valid(class)
-                                || field.is_empty()
-                                || !field_descriptor_is_valid(ty)
-                            {
-                                return Err(bail(format!(
-                                    "method_code_patch symbol `{}` has an invalid field descriptor",
-                                    symbol.name()
-                                )));
-                            }
-                        }
-                        DbpCodeSymbol::Method {
-                            class,
-                            method,
-                            proto,
-                            ..
-                        } => {
-                            if !class_descriptor_is_valid(class)
-                                || method.is_empty()
-                                || !full_method_descriptor_is_valid(proto)
-                            {
-                                return Err(bail(format!(
-                                    "method_code_patch symbol `{}` has an invalid method descriptor",
-                                    symbol.name()
-                                )));
-                            }
-                        }
-                    }
-                }
-
-                let mut used_symbols = BTreeSet::new();
-                for (index, replacement) in replacements.iter().enumerate() {
-                    let from = parse_code_template(&replacement.from).map_err(|message| {
-                        bail(format!(
-                            "method_code_patch replacement {} `from`: {message}",
-                            index + 1
-                        ))
-                    })?;
-                    let to = parse_code_template(&replacement.to).map_err(|message| {
-                        bail(format!(
-                            "method_code_patch replacement {} `to`: {message}",
-                            index + 1
-                        ))
-                    })?;
-                    if replacement.expected == 0 {
-                        return Err(bail(format!(
-                            "method_code_patch replacement {} `expected` must be non-zero",
-                            index + 1
-                        )));
-                    }
-                    if from.bytes.is_empty()
-                        || from.bytes.len() % 2 != 0
-                        || from.bytes.len() != to.bytes.len()
-                    {
-                        return Err(bail(format!(
-                            "method_code_patch replacement {} must be non-empty, code-unit aligned, and size-preserving ({} != {})",
-                            index + 1,
-                            from.bytes.len(),
-                            to.bytes.len()
-                        )));
-                    }
-                    if from == to {
-                        return Err(bail(format!(
-                            "method_code_patch replacement {} must change at least one byte",
-                            index + 1
-                        )));
-                    }
-                    for template in [&from, &to] {
-                        let mut slots = Vec::with_capacity(template.slots.len());
-                        for slot in &template.slots {
-                            let Some(symbol) = symbol_by_name.get(slot.name.as_str()) else {
-                                return Err(bail(format!(
-                                    "method_code_patch replacement {} references undefined symbol `{}`",
-                                    index + 1,
-                                    slot.name
-                                )));
-                            };
-                            used_symbols.insert(slot.name.clone());
-                            slots.push(MethodCodeTemplateSlot {
-                                offset: slot.offset,
-                                width: slot.width,
-                                kind: symbol.kind(),
-                            });
-                        }
-                        validate_method_code_template_slots(&template.bytes, &slots).map_err(
-                            |error| {
-                                bail(format!(
-                                    "method_code_patch replacement {}: {error}",
-                                    index + 1
-                                ))
-                            },
-                        )?;
-                    }
-                }
-                for symbol in symbols {
-                    if !used_symbols.contains(symbol.name()) {
-                        return Err(bail(format!(
-                            "method_code_patch has unused symbol `{}`",
-                            symbol.name()
-                        )));
-                    }
-                }
-            }
-            DbpOp::MethodCodeRedirect {
-                class,
-                method,
-                proto,
-                donor_class,
-                donor_method,
-                donor_proto,
-                ..
-            } => {
-                for (label, class_name, method_name, method_proto) in [
-                    ("target", class, method, proto),
-                    ("donor", donor_class, donor_method, donor_proto),
-                ] {
-                    if !class_descriptor_is_valid(class_name)
-                        || method_name.is_empty()
-                        || !full_method_descriptor_is_valid(method_proto)
-                    {
-                        return Err(bail(format!(
-                            "method_code_redirect `{label}` must specify a valid class, method, and prototype"
-                        )));
-                    }
-                }
-                let target_ret = parse_method_descriptor(proto)
-                    .map(|(ret, _)| ret)
-                    .ok_or_else(|| bail("invalid method_code_redirect target prototype".into()))?;
-                let donor_ret = parse_method_descriptor(donor_proto)
-                    .map(|(ret, _)| ret)
-                    .ok_or_else(|| bail("invalid method_code_redirect donor prototype".into()))?;
-                if target_ret != donor_ret {
-                    return Err(bail(format!(
-                        "method_code_redirect target and donor return types must match (`{target_ret}` != `{donor_ret}`)"
-                    )));
-                }
-                if class == donor_class && method == donor_method && proto == donor_proto {
-                    return Err(bail(
-                        "method_code_redirect target and donor must be different methods".into(),
-                    ));
-                }
-            }
-            DbpOp::PreferenceControllerHide {
-                class,
-                preference_key,
-                preference_field,
-                ..
-            } => {
-                if !class_descriptor_is_valid(class) {
-                    return Err(bail(format!(
-                        "preference_controller_hide `class` must be a JVM descriptor like `Lcom/x/Y;`, got `{class}`"
-                    )));
-                }
-                if preference_key.is_empty() || preference_key.contains('\0') {
-                    return Err(bail(
-                        "preference_controller_hide `preference_key` must be a non-empty DEX string"
-                            .to_string(),
-                    ));
-                }
-                if preference_field.is_empty() {
-                    return Err(bail(
-                        "preference_controller_hide `preference_field` must not be empty"
-                            .to_string(),
-                    ));
-                }
-            }
-            DbpOp::ResourceBool { resource, .. } => {
-                if !resource_name_is_safe(resource) {
-                    return Err(bail(format!(
-                        "unsafe resource name `{resource}` (expected an Android resource entry name)"
-                    )));
-                }
-            }
-            DbpOp::ResourceDimen { resource, dp, .. } => {
-                if !resource_name_is_safe(resource) {
-                    return Err(bail(format!(
-                        "unsafe resource name `{resource}` (expected an Android resource entry name)"
-                    )));
-                }
-                if !(0..=0x00ff_ffff).contains(dp) {
-                    return Err(bail(format!(
-                        "resource dimension `{resource}` value {dp}dp out of range (0..=16777215)"
-                    )));
-                }
-            }
-            DbpOp::OtaCert { cert, .. } => {
-                if cert.trim().is_empty() {
-                    return Err(bail(
-                        "ota_cert `cert` must name a certificate file".to_string(),
-                    ));
-                }
-            }
-            DbpOp::TextReplace { from, to, .. } => {
-                if from.is_empty() {
-                    return Err(bail("text_replace `from` must not be empty".to_string()));
-                }
-                if from.len() != to.len() {
-                    return Err(bail(format!(
-                        "text_replace `from` and `to` must have identical byte length ({} != {})",
-                        from.len(),
-                        to.len()
-                    )));
-                }
-            }
-            DbpOp::ZipEntryReplace {
-                entries, payload, ..
-            } => {
-                if entries.is_empty() {
-                    return Err(bail(
-                        "zip_entry_replace `entries` must not be empty".to_string(),
-                    ));
-                }
-                let mut seen = BTreeSet::new();
-                for entry in entries {
-                    if entry.is_empty() || entry.contains('\0') {
-                        return Err(bail(
-                            "zip_entry_replace `entries` must be non-empty zip paths".to_string(),
-                        ));
-                    }
-                    if !seen.insert(entry) {
-                        return Err(bail(format!(
-                            "zip_entry_replace lists duplicate entry `{entry}`"
-                        )));
-                    }
-                }
-                let parsed = parse_code_template(payload)
-                    .map_err(|message| bail(format!("zip_entry_replace `payload`: {message}")))?;
-                if !parsed.slots.is_empty() {
-                    return Err(bail(
-                        "zip_entry_replace `payload` must be plain hex bytes (no ${slots})"
-                            .to_string(),
-                    ));
-                }
-                if parsed.bytes.is_empty() {
-                    return Err(bail(
-                        "zip_entry_replace `payload` must not be empty".to_string(),
-                    ));
-                }
-            }
-            DbpOp::LayoutCollapse {
-                node_id, expected, ..
-            } => {
-                if *node_id <= 0 {
-                    return Err(bail(
-                        "layout_collapse `node_id` must be a positive resource id".to_string(),
-                    ));
-                }
-                if *expected == 0 {
-                    return Err(bail(
-                        "layout_collapse `expected` must be non-zero".to_string(),
-                    ));
-                }
-            }
-            DbpOp::LayoutBackground {
-                node_id,
-                drawable,
-                expected,
-                ..
-            } => {
-                if *node_id <= 0 {
-                    return Err(bail(
-                        "layout_background `node_id` must be a positive resource id".to_string(),
-                    ));
-                }
-                if *drawable <= 0 {
-                    return Err(bail(
-                        "layout_background `drawable` must be a positive resource id".to_string(),
-                    ));
-                }
-                if *expected == 0 {
-                    return Err(bail(
-                        "layout_background `expected` must be non-zero".to_string(),
-                    ));
-                }
-            }
-            DbpOp::LayoutIntAttribute {
-                node_id,
-                attribute,
-                expected,
-                ..
-            } => {
-                if *node_id <= 0 {
-                    return Err(bail(
-                        "layout_int_attribute `node_id` must be a positive resource id".to_string(),
-                    ));
-                }
-                if attribute.is_empty() {
-                    return Err(bail(
-                        "layout_int_attribute `attribute` must be non-empty".to_string(),
-                    ));
-                }
-                if *expected == 0 {
-                    return Err(bail(
-                        "layout_int_attribute `expected` must be non-zero".to_string(),
-                    ));
-                }
-            }
-            DbpOp::PermissionProtection { permission, .. } => {
-                if permission.is_empty() {
-                    return Err(bail(
-                        "permission_protection `permission` must not be empty".to_string(),
-                    ));
-                }
-                if permission.chars().any(char::is_whitespace) {
-                    return Err(bail(
-                        "permission_protection `permission` must not contain whitespace"
-                            .to_string(),
-                    ));
-                }
-            }
-            DbpOp::FieldConstBool {
-                scan_class,
-                scan_method,
-                target_class,
-                target_field,
-                ..
-            } => {
-                for (label, class) in [
-                    ("scan_class", scan_class.as_str()),
-                    ("target_class", target_class.as_str()),
-                ] {
-                    if !(class.starts_with('L') && class.ends_with(';') && class.len() > 2) {
-                        return Err(bail(format!(
-                            "field_const_bool `{label}` must be a JVM descriptor like `Lcom/x/Y;`, got `{class}`"
-                        )));
-                    }
-                }
-                if scan_method.as_ref().is_some_and(String::is_empty) {
-                    return Err(bail(
-                        "field_const_bool `scan_method` must not be empty when set".to_string(),
-                    ));
-                }
-                if target_field.is_empty() {
-                    return Err(bail(
-                        "field_const_bool `target_field` must not be empty".to_string(),
-                    ));
-                }
-            }
-            DbpOp::IntentActionBroadcast {
-                from_action,
-                to_action,
-                ..
-            } => {
-                if from_action.is_empty() || to_action.is_empty() {
-                    return Err(bail(
-                        "intent_action_broadcast actions must not be empty".to_string(),
-                    ));
-                }
-                if from_action == to_action {
-                    return Err(bail(
-                        "intent_action_broadcast `from_action` and `to_action` must differ"
-                            .to_string(),
-                    ));
-                }
-            }
-            DbpOp::MethodBroadcastFinish {
-                class,
-                method,
-                proto,
-                super_class,
-                action,
-                ..
-            } => {
-                for (label, class_name) in [
-                    ("class", class.as_str()),
-                    ("super_class", super_class.as_str()),
-                ] {
-                    if !(class_name.starts_with('L')
-                        && class_name.ends_with(';')
-                        && class_name.len() > 2)
-                    {
-                        return Err(bail(format!(
-                            "method_broadcast_finish `{label}` must be a JVM descriptor like `Lcom/x/Y;`, got `{class_name}`"
-                        )));
-                    }
-                }
-                if method.is_empty() {
-                    return Err(bail(
-                        "method_broadcast_finish `method` must not be empty".to_string(),
-                    ));
-                }
-                if action.is_empty() {
-                    return Err(bail(
-                        "method_broadcast_finish `action` must not be empty".to_string(),
-                    ));
-                }
-                if parse_method_descriptor(proto).is_none() {
-                    return Err(bail(format!(
-                        "method_broadcast_finish `proto` is not a valid JVM descriptor: `{proto}`"
-                    )));
-                }
-            }
-            DbpOp::FragmentHide { class, method, .. } => {
-                if !(class.starts_with('L') && class.ends_with(';') && class.len() > 2) {
-                    return Err(bail(format!(
-                        "fragment_hide `class` must be a JVM descriptor like `Lcom/x/Frag;`, got `{class}`"
-                    )));
-                }
-                if method.is_empty() {
-                    return Err(bail("fragment_hide `method` must not be empty".to_string()));
-                }
-            }
-            DbpOp::NopInvoke {
-                scan_class,
-                scan_method,
-                target_class,
-                proto,
-                anchor_string,
-                anchor_int,
-                ..
-            } => {
-                if !(scan_class.starts_with('L')
-                    && scan_class.ends_with(';')
-                    && scan_class.len() > 2)
+                if !class_descriptor_is_valid(class)
+                    || method.is_empty()
+                    || !full_method_descriptor_is_valid(proto)
                 {
                     return Err(bail(format!(
-                        "nop_invoke `scan_class` must be a JVM descriptor like `Lcom/x/Y;`, got `{scan_class}`"
+                        "method_code_patch symbol `{}` has an invalid method descriptor",
+                        symbol.name()
                     )));
-                }
-                if !(target_class.starts_with('L')
-                    && target_class.ends_with(';')
-                    && target_class.len() > 2)
-                {
-                    return Err(bail(format!(
-                        "nop_invoke `target_class` must be a JVM descriptor like `Lcom/x/Y;`, got `{target_class}`"
-                    )));
-                }
-                if scan_method.is_empty() {
-                    return Err(bail(
-                        "nop_invoke `scan_method` must not be empty".to_string(),
-                    ));
-                }
-                if parse_method_descriptor(proto).is_none() {
-                    return Err(bail(format!("invalid method descriptor `{proto}`")));
-                }
-                match (anchor_string, anchor_int) {
-                    (Some(s), None) => {
-                        if s.is_empty() {
-                            return Err(bail(
-                                "nop_invoke `anchor_string` must not be empty".to_string(),
-                            ));
-                        }
-                    }
-                    (None, Some(_)) => {}
-                    (None, None) => {
-                        return Err(bail(
-                            "nop_invoke requires exactly one of `anchor_string` / `anchor_int`"
-                                .to_string(),
-                        ));
-                    }
-                    (Some(_), Some(_)) => {
-                        return Err(bail(
-                            "nop_invoke must set only one of `anchor_string` / `anchor_int`, not both"
-                                .to_string(),
-                        ));
-                    }
-                }
-            }
-            DbpOp::ForceViewGone {
-                scan_class,
-                scan_method,
-                view_ids,
-                scratch_reg,
-                ..
-            } => {
-                if !(scan_class.starts_with('L')
-                    && scan_class.ends_with(';')
-                    && scan_class.len() > 2)
-                {
-                    return Err(bail(format!(
-                        "force_view_gone `scan_class` must be a JVM descriptor like `Lcom/x/Y;`, got `{scan_class}`"
-                    )));
-                }
-                if scan_method.is_empty() {
-                    return Err(bail(
-                        "force_view_gone `scan_method` must not be empty".to_string(),
-                    ));
-                }
-                if view_ids.is_empty() {
-                    return Err(bail(
-                        "force_view_gone `view_ids` must not be empty".to_string(),
-                    ));
-                }
-                if *scratch_reg >= 16 {
-                    return Err(bail(format!(
-                        "force_view_gone `scratch_reg` must be a nibble-encodable register (0..=15), got {scratch_reg}"
-                    )));
-                }
-            }
-            DbpOp::RemoteviewsHide {
-                scan_class,
-                scan_method,
-                rv_reg,
-                scratch_reg,
-                ..
-            } => {
-                if !(scan_class.starts_with('L')
-                    && scan_class.ends_with(';')
-                    && scan_class.len() > 2)
-                {
-                    return Err(bail(format!(
-                        "remoteviews_hide `scan_class` must be a JVM descriptor like `Lcom/x/Y;`, got `{scan_class}`"
-                    )));
-                }
-                if scan_method.is_empty() {
-                    return Err(bail(
-                        "remoteviews_hide `scan_method` must not be empty".to_string(),
-                    ));
-                }
-                if *rv_reg >= 16 || *scratch_reg >= 16 {
-                    return Err(bail(
-                        "remoteviews_hide `rv_reg` / `scratch_reg` must be nibble-encodable registers (0..=15)"
-                            .to_string(),
-                    ));
                 }
             }
         }
     }
-    resolve_ota_certs(path, &mut doc)?;
-    Ok(doc)
+    Ok(symbol_by_name)
+}
+
+/// Validate each `method_code_patch` replacement and that every symbol is used.
+fn validate_code_replacements(
+    symbols: &[DbpCodeSymbol],
+    replacements: &[DbpCodeReplacement],
+    symbol_by_name: &BTreeMap<&str, &DbpCodeSymbol>,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    let mut used_symbols = BTreeSet::new();
+    for (index, replacement) in replacements.iter().enumerate() {
+        let from = parse_code_template(&replacement.from).map_err(|message| {
+            bail(format!(
+                "method_code_patch replacement {} `from`: {message}",
+                index + 1
+            ))
+        })?;
+        let to = parse_code_template(&replacement.to).map_err(|message| {
+            bail(format!(
+                "method_code_patch replacement {} `to`: {message}",
+                index + 1
+            ))
+        })?;
+        if replacement.expected == 0 {
+            return Err(bail(format!(
+                "method_code_patch replacement {} `expected` must be non-zero",
+                index + 1
+            )));
+        }
+        if from.bytes.is_empty() || from.bytes.len() % 2 != 0 || from.bytes.len() != to.bytes.len()
+        {
+            return Err(bail(format!(
+                "method_code_patch replacement {} must be non-empty, code-unit aligned, and size-preserving ({} != {})",
+                index + 1,
+                from.bytes.len(),
+                to.bytes.len()
+            )));
+        }
+        if from == to {
+            return Err(bail(format!(
+                "method_code_patch replacement {} must change at least one byte",
+                index + 1
+            )));
+        }
+        for template in [&from, &to] {
+            let mut slots = Vec::with_capacity(template.slots.len());
+            for slot in &template.slots {
+                let Some(symbol) = symbol_by_name.get(slot.name.as_str()) else {
+                    return Err(bail(format!(
+                        "method_code_patch replacement {} references undefined symbol `{}`",
+                        index + 1,
+                        slot.name
+                    )));
+                };
+                used_symbols.insert(slot.name.clone());
+                slots.push(MethodCodeTemplateSlot {
+                    offset: slot.offset,
+                    width: slot.width,
+                    kind: symbol.kind(),
+                });
+            }
+            validate_method_code_template_slots(&template.bytes, &slots).map_err(|error| {
+                bail(format!(
+                    "method_code_patch replacement {}: {error}",
+                    index + 1
+                ))
+            })?;
+        }
+    }
+    for symbol in symbols {
+        if !used_symbols.contains(symbol.name()) {
+            return Err(bail(format!(
+                "method_code_patch has unused symbol `{}`",
+                symbol.name()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate one `method_code_redirect` op.
+fn validate_method_code_redirect(
+    class: &str,
+    method: &str,
+    proto: &str,
+    donor_class: &str,
+    donor_method: &str,
+    donor_proto: &str,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    for (label, class_name, method_name, method_proto) in [
+        ("target", class, method, proto),
+        ("donor", donor_class, donor_method, donor_proto),
+    ] {
+        if !class_descriptor_is_valid(class_name)
+            || method_name.is_empty()
+            || !full_method_descriptor_is_valid(method_proto)
+        {
+            return Err(bail(format!(
+                "method_code_redirect `{label}` must specify a valid class, method, and prototype"
+            )));
+        }
+    }
+    let target_ret = parse_method_descriptor(proto)
+        .map(|(ret, _)| ret)
+        .ok_or_else(|| bail("invalid method_code_redirect target prototype".into()))?;
+    let donor_ret = parse_method_descriptor(donor_proto)
+        .map(|(ret, _)| ret)
+        .ok_or_else(|| bail("invalid method_code_redirect donor prototype".into()))?;
+    if target_ret != donor_ret {
+        return Err(bail(format!(
+            "method_code_redirect target and donor return types must match (`{target_ret}` != `{donor_ret}`)"
+        )));
+    }
+    if class == donor_class && method == donor_method && proto == donor_proto {
+        return Err(bail(
+            "method_code_redirect target and donor must be different methods".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `preference_controller_hide` op.
+fn validate_preference_controller_hide(
+    class: &str,
+    preference_key: &str,
+    preference_field: &str,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if !class_descriptor_is_valid(class) {
+        return Err(bail(format!(
+            "preference_controller_hide `class` must be a JVM descriptor like `Lcom/x/Y;`, got `{class}`"
+        )));
+    }
+    if preference_key.is_empty() || preference_key.contains('\0') {
+        return Err(bail(
+            "preference_controller_hide `preference_key` must be a non-empty DEX string"
+                .to_string(),
+        ));
+    }
+    if preference_field.is_empty() {
+        return Err(bail(
+            "preference_controller_hide `preference_field` must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `zip_entry_replace` op.
+fn validate_zip_entry_replace(
+    entries: &[String],
+    payload: &str,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if entries.is_empty() {
+        return Err(bail(
+            "zip_entry_replace `entries` must not be empty".to_string(),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        if entry.is_empty() || entry.contains('\0') {
+            return Err(bail(
+                "zip_entry_replace `entries` must be non-empty zip paths".to_string(),
+            ));
+        }
+        if !seen.insert(entry) {
+            return Err(bail(format!(
+                "zip_entry_replace lists duplicate entry `{entry}`"
+            )));
+        }
+    }
+    let parsed = parse_code_template(payload)
+        .map_err(|message| bail(format!("zip_entry_replace `payload`: {message}")))?;
+    if !parsed.slots.is_empty() {
+        return Err(bail(
+            "zip_entry_replace `payload` must be plain hex bytes (no ${slots})".to_string(),
+        ));
+    }
+    if parsed.bytes.is_empty() {
+        return Err(bail(
+            "zip_entry_replace `payload` must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `layout_collapse` op.
+fn validate_layout_collapse(
+    node_id: i32,
+    expected: usize,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if node_id <= 0 {
+        return Err(bail(
+            "layout_collapse `node_id` must be a positive resource id".to_string(),
+        ));
+    }
+    if expected == 0 {
+        return Err(bail(
+            "layout_collapse `expected` must be non-zero".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `layout_background` op.
+fn validate_layout_background(
+    node_id: i32,
+    drawable: i32,
+    expected: usize,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if node_id <= 0 {
+        return Err(bail(
+            "layout_background `node_id` must be a positive resource id".to_string(),
+        ));
+    }
+    if drawable <= 0 {
+        return Err(bail(
+            "layout_background `drawable` must be a positive resource id".to_string(),
+        ));
+    }
+    if expected == 0 {
+        return Err(bail(
+            "layout_background `expected` must be non-zero".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `layout_int_attribute` op.
+fn validate_layout_int_attribute(
+    node_id: i32,
+    attribute: &str,
+    expected: usize,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if node_id <= 0 {
+        return Err(bail(
+            "layout_int_attribute `node_id` must be a positive resource id".to_string(),
+        ));
+    }
+    if attribute.is_empty() {
+        return Err(bail(
+            "layout_int_attribute `attribute` must be non-empty".to_string(),
+        ));
+    }
+    if expected == 0 {
+        return Err(bail(
+            "layout_int_attribute `expected` must be non-zero".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `permission_protection` op.
+fn validate_permission_protection(
+    permission: &str,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if permission.is_empty() {
+        return Err(bail(
+            "permission_protection `permission` must not be empty".to_string(),
+        ));
+    }
+    if permission.chars().any(char::is_whitespace) {
+        return Err(bail(
+            "permission_protection `permission` must not contain whitespace".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `field_const_bool` op.
+fn validate_field_const_bool(
+    scan_class: &str,
+    scan_method: &Option<String>,
+    target_class: &str,
+    target_field: &str,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    for (label, class) in [("scan_class", scan_class), ("target_class", target_class)] {
+        if !(class.starts_with('L') && class.ends_with(';') && class.len() > 2) {
+            return Err(bail(format!(
+                "field_const_bool `{label}` must be a JVM descriptor like `Lcom/x/Y;`, got `{class}`"
+            )));
+        }
+    }
+    if scan_method.as_ref().is_some_and(String::is_empty) {
+        return Err(bail(
+            "field_const_bool `scan_method` must not be empty when set".to_string(),
+        ));
+    }
+    if target_field.is_empty() {
+        return Err(bail(
+            "field_const_bool `target_field` must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `intent_action_broadcast` op.
+fn validate_intent_action_broadcast(
+    from_action: &str,
+    to_action: &str,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if from_action.is_empty() || to_action.is_empty() {
+        return Err(bail(
+            "intent_action_broadcast actions must not be empty".to_string(),
+        ));
+    }
+    if from_action == to_action {
+        return Err(bail(
+            "intent_action_broadcast `from_action` and `to_action` must differ".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `method_broadcast_finish` op.
+fn validate_method_broadcast_finish(
+    class: &str,
+    method: &str,
+    proto: &str,
+    super_class: &str,
+    action: &str,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    for (label, class_name) in [("class", class), ("super_class", super_class)] {
+        if !(class_name.starts_with('L') && class_name.ends_with(';') && class_name.len() > 2) {
+            return Err(bail(format!(
+                "method_broadcast_finish `{label}` must be a JVM descriptor like `Lcom/x/Y;`, got `{class_name}`"
+            )));
+        }
+    }
+    if method.is_empty() {
+        return Err(bail(
+            "method_broadcast_finish `method` must not be empty".to_string(),
+        ));
+    }
+    if action.is_empty() {
+        return Err(bail(
+            "method_broadcast_finish `action` must not be empty".to_string(),
+        ));
+    }
+    if parse_method_descriptor(proto).is_none() {
+        return Err(bail(format!(
+            "method_broadcast_finish `proto` is not a valid JVM descriptor: `{proto}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate one `fragment_hide` op.
+fn validate_fragment_hide(
+    class: &str,
+    method: &str,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if !(class.starts_with('L') && class.ends_with(';') && class.len() > 2) {
+        return Err(bail(format!(
+            "fragment_hide `class` must be a JVM descriptor like `Lcom/x/Frag;`, got `{class}`"
+        )));
+    }
+    if method.is_empty() {
+        return Err(bail("fragment_hide `method` must not be empty".to_string()));
+    }
+    Ok(())
+}
+
+/// Validate one `nop_invoke` op.
+fn validate_nop_invoke(
+    scan_class: &str,
+    scan_method: &str,
+    target_class: &str,
+    proto: &str,
+    anchor_string: &Option<String>,
+    anchor_int: &Option<i32>,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if !(scan_class.starts_with('L') && scan_class.ends_with(';') && scan_class.len() > 2) {
+        return Err(bail(format!(
+            "nop_invoke `scan_class` must be a JVM descriptor like `Lcom/x/Y;`, got `{scan_class}`"
+        )));
+    }
+    if !(target_class.starts_with('L') && target_class.ends_with(';') && target_class.len() > 2) {
+        return Err(bail(format!(
+            "nop_invoke `target_class` must be a JVM descriptor like `Lcom/x/Y;`, got `{target_class}`"
+        )));
+    }
+    if scan_method.is_empty() {
+        return Err(bail(
+            "nop_invoke `scan_method` must not be empty".to_string(),
+        ));
+    }
+    if parse_method_descriptor(proto).is_none() {
+        return Err(bail(format!("invalid method descriptor `{proto}`")));
+    }
+    match (anchor_string, anchor_int) {
+        (Some(s), None) => {
+            if s.is_empty() {
+                return Err(bail(
+                    "nop_invoke `anchor_string` must not be empty".to_string(),
+                ));
+            }
+        }
+        (None, Some(_)) => {}
+        (None, None) => {
+            return Err(bail(
+                "nop_invoke requires exactly one of `anchor_string` / `anchor_int`".to_string(),
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(bail(
+                "nop_invoke must set only one of `anchor_string` / `anchor_int`, not both"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate one `force_view_gone` op.
+fn validate_force_view_gone(
+    scan_class: &str,
+    scan_method: &str,
+    view_ids: &[i32],
+    scratch_reg: u8,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if !(scan_class.starts_with('L') && scan_class.ends_with(';') && scan_class.len() > 2) {
+        return Err(bail(format!(
+            "force_view_gone `scan_class` must be a JVM descriptor like `Lcom/x/Y;`, got `{scan_class}`"
+        )));
+    }
+    if scan_method.is_empty() {
+        return Err(bail(
+            "force_view_gone `scan_method` must not be empty".to_string(),
+        ));
+    }
+    if view_ids.is_empty() {
+        return Err(bail(
+            "force_view_gone `view_ids` must not be empty".to_string(),
+        ));
+    }
+    if scratch_reg >= 16 {
+        return Err(bail(format!(
+            "force_view_gone `scratch_reg` must be a nibble-encodable register (0..=15), got {scratch_reg}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate one `remoteviews_hide` op.
+fn validate_remoteviews_hide(
+    scan_class: &str,
+    scan_method: &str,
+    rv_reg: u8,
+    scratch_reg: u8,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    if !(scan_class.starts_with('L') && scan_class.ends_with(';') && scan_class.len() > 2) {
+        return Err(bail(format!(
+            "remoteviews_hide `scan_class` must be a JVM descriptor like `Lcom/x/Y;`, got `{scan_class}`"
+        )));
+    }
+    if scan_method.is_empty() {
+        return Err(bail(
+            "remoteviews_hide `scan_method` must not be empty".to_string(),
+        ));
+    }
+    if rv_reg >= 16 || scratch_reg >= 16 {
+        return Err(bail(
+            "remoteviews_hide `rv_reg` / `scratch_reg` must be nibble-encodable registers (0..=15)"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Resolve each `ota_cert` path against the `.dbp` file's directory and check
