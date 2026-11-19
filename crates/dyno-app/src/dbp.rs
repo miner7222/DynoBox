@@ -41,11 +41,11 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
+use dynobox_core::bytes;
 use flate2::read::DeflateDecoder;
 use memchr::memmem;
 use serde::Deserialize;
 
-use crate::byte_io::write_u32_le;
 use crate::dex_patch::{
     DexMethodRef, DexPoolSymbol, DexPoolSymbolKind, MethodCodeReplacement, MethodCodeTemplateSlot,
     NopAnchor, force_axml_background, force_axml_collapse, force_axml_int_attribute,
@@ -1896,8 +1896,10 @@ fn apply_apk_bytes(apk_bytes: &mut [u8], file: &str, ops: &[&DbpOp]) -> Result<D
                 recompute_dex_header_sums(dex);
             }
             let new_crc = crc32_ieee(&apk_bytes[dex_off..dex_end]);
-            write_u32_le(apk_bytes, entry.local_header_crc_offset, new_crc);
-            write_u32_le(apk_bytes, entry.cd_crc_offset, new_crc);
+            bytes::put_u32_le(apk_bytes, entry.local_header_crc_offset, new_crc)
+                .context("ZIP local header CRC field out of range")?;
+            bytes::put_u32_le(apk_bytes, entry.cd_crc_offset, new_crc)
+                .context("ZIP central directory CRC field out of range")?;
             patched_entries.push(entry.name.clone());
         }
     }
@@ -1974,8 +1976,10 @@ fn apply_apk_bytes(apk_bytes: &mut [u8], file: &str, ops: &[&DbpOp]) -> Result<D
         }
         if arsc_modified {
             let new_crc = crc32_ieee(&apk_bytes[arsc_off..arsc_end]);
-            write_u32_le(apk_bytes, entry.local_header_crc_offset, new_crc);
-            write_u32_le(apk_bytes, entry.cd_crc_offset, new_crc);
+            bytes::put_u32_le(apk_bytes, entry.local_header_crc_offset, new_crc)
+                .context("ZIP local header CRC field out of range")?;
+            bytes::put_u32_le(apk_bytes, entry.cd_crc_offset, new_crc)
+                .context("ZIP central directory CRC field out of range")?;
             patched_entries.push(entry.name.clone());
         }
     }

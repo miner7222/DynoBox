@@ -25,13 +25,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use dynobox_core::bytes;
 use memchr::memmem;
 
 use crate::avb_descriptor::{
     SHA256_DIGEST_SIZE, VerityProgressCallback, hex_encode, patch_hashtree_root_digest,
     read_hashtree_params, regenerate_hashtree_with_progress,
 };
-use crate::byte_io::{read_u16_le, read_u32_le, write_u32_le};
 use crate::dex_util::recompute_dex_header_sums;
 use crate::events::{EventSink, NoopEventSink, Prompt, PromptReply};
 use crate::ext4_helpers::{lookup_inode_at_path, open_ext4_volume, write_via_extents};
@@ -420,12 +420,14 @@ where
 
     // 10. Recompute jar CRC32 over the patched dex slice.
     let new_crc = crc32_ieee(&jar_bytes[dex_data_off..dex_data_end]);
-    write_u32_le(
+    bytes::put_u32_le(
         &mut jar_bytes,
         target_entry.local_header_crc_offset,
         new_crc,
-    );
-    write_u32_le(&mut jar_bytes, target_entry.cd_crc_offset, new_crc);
+    )
+    .context("jar local header CRC field out of range")?;
+    bytes::put_u32_le(&mut jar_bytes, target_entry.cd_crc_offset, new_crc)
+        .context("jar central directory CRC field out of range")?;
 
     // 11. Write rewritten jar back to system.img.
     write_via_extents(input.system_image, &jar_bytes, &jar_extents, block_size)?;
@@ -842,16 +844,16 @@ pub(crate) mod dex_walker {
         if dex.len() < 0x70 {
             bail!("dex truncated below header size");
         }
-        let string_ids_size = read_u32_le(dex, 0x38) as usize;
-        let string_ids_off = read_u32_le(dex, 0x3C) as usize;
-        let type_ids_size = read_u32_le(dex, 0x40) as usize;
-        let type_ids_off = read_u32_le(dex, 0x44) as usize;
-        let proto_ids_size = read_u32_le(dex, 0x48) as usize;
-        let proto_ids_off = read_u32_le(dex, 0x4C) as usize;
-        let method_ids_size = read_u32_le(dex, 0x58) as usize;
-        let method_ids_off = read_u32_le(dex, 0x5C) as usize;
-        let class_defs_size = read_u32_le(dex, 0x60) as usize;
-        let class_defs_off = read_u32_le(dex, 0x64) as usize;
+        let string_ids_size = bytes::u32_le(dex, 0x38).context("dex header truncated")? as usize;
+        let string_ids_off = bytes::u32_le(dex, 0x3C).context("dex header truncated")? as usize;
+        let type_ids_size = bytes::u32_le(dex, 0x40).context("dex header truncated")? as usize;
+        let type_ids_off = bytes::u32_le(dex, 0x44).context("dex header truncated")? as usize;
+        let proto_ids_size = bytes::u32_le(dex, 0x48).context("dex header truncated")? as usize;
+        let proto_ids_off = bytes::u32_le(dex, 0x4C).context("dex header truncated")? as usize;
+        let method_ids_size = bytes::u32_le(dex, 0x58).context("dex header truncated")? as usize;
+        let method_ids_off = bytes::u32_le(dex, 0x5C).context("dex header truncated")? as usize;
+        let class_defs_size = bytes::u32_le(dex, 0x60).context("dex header truncated")? as usize;
+        let class_defs_off = bytes::u32_le(dex, 0x64).context("dex header truncated")? as usize;
 
         // 1. Find the type_idx of LgsiFeatures.
         let lgsi_features_type_idx = find_type_idx(
@@ -1011,8 +1013,10 @@ pub(crate) mod dex_walker {
         if code_off + 16 > dex.len() {
             bail!("dex code_item header out of bounds at offset {code_off}");
         }
-        let registers_size = read_u16_le(dex, code_off) as usize;
-        let insns_size = read_u32_le(dex, code_off + 12) as usize;
+        let registers_size =
+            bytes::u16_le(dex, code_off).context("dex code_item truncated")? as usize;
+        let insns_size =
+            bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
         let insns_off = code_off + 16;
         let insns_end = insns_off
             .checked_add(
@@ -1079,17 +1083,19 @@ pub(crate) mod dex_walker {
             match opcode {
                 0x1A => {
                     // const-string vAA, string@BBBB (fmt 21c)
-                    let string_idx = read_u16_le(insn, 2) as u32;
+                    let string_idx =
+                        bytes::u16_le(insn, 2).context("dex instruction truncated")? as u32;
                     last_string_idx = Some(string_idx);
                 }
                 0x1B => {
                     // const-string/jumbo vAA, string@BBBBBBBB (fmt 31c)
-                    let string_idx = read_u32_le(insn, 2);
+                    let string_idx = bytes::u32_le(insn, 2).context("dex instruction truncated")?;
                     last_string_idx = Some(string_idx);
                 }
                 0x70 => {
                     // invoke-direct {vC, vD, vE, vF, vG}, method@BBBB (fmt 35c)
-                    let method_idx = read_u16_le(insn, 2) as u32;
+                    let method_idx =
+                        bytes::u16_le(insn, 2).context("dex instruction truncated")? as u32;
                     if method_idx == target_method_idx {
                         let arg_count = (insn[1] >> 4) & 0x0F;
                         if arg_count == 4 {
@@ -1295,7 +1301,7 @@ pub(crate) mod dex_walker {
         }
         for idx in 0..type_ids_size {
             let entry_off = type_ids_off + idx * 4;
-            let descriptor_idx = read_u32_le(dex, entry_off);
+            let descriptor_idx = bytes::u32_le(dex, entry_off).context("dex type_id truncated")?;
             if descriptor_idx == s_idx {
                 return Ok(Some(idx as u32));
             }
@@ -1319,9 +1325,11 @@ pub(crate) mod dex_walker {
         }
         for idx in 0..method_ids_size {
             let entry_off = method_ids_off + idx * 8;
-            let class_idx = read_u16_le(dex, entry_off) as u32;
-            let proto_at_idx = read_u16_le(dex, entry_off + 2) as u32;
-            let name_idx = read_u32_le(dex, entry_off + 4);
+            let class_idx =
+                bytes::u16_le(dex, entry_off).context("dex method_id truncated")? as u32;
+            let proto_at_idx =
+                bytes::u16_le(dex, entry_off + 2).context("dex method_id truncated")? as u32;
+            let name_idx = bytes::u32_le(dex, entry_off + 4).context("dex method_id truncated")?;
             if class_idx == class_type_idx
                 && proto_at_idx == proto_idx
                 && name_idx == name_string_idx
@@ -1391,8 +1399,10 @@ pub(crate) mod dex_walker {
 
         for idx in 0..proto_ids_size {
             let entry_off = proto_ids_off + idx * 12;
-            let return_type_idx = read_u32_le(dex, entry_off + 4);
-            let parameters_off = read_u32_le(dex, entry_off + 8) as usize;
+            let return_type_idx =
+                bytes::u32_le(dex, entry_off + 4).context("dex proto_id truncated")?;
+            let parameters_off =
+                bytes::u32_le(dex, entry_off + 8).context("dex proto_id truncated")? as usize;
             if return_type_idx != target_return_type_idx {
                 continue;
             }
@@ -1408,7 +1418,8 @@ pub(crate) mod dex_walker {
             if parameters_off + 4 > dex.len() {
                 continue;
             }
-            let list_size = read_u32_le(dex, parameters_off) as usize;
+            let list_size =
+                bytes::u32_le(dex, parameters_off).context("dex proto_id truncated")? as usize;
             if list_size != target_param_type_idxs.len() {
                 continue;
             }
@@ -1419,7 +1430,8 @@ pub(crate) mod dex_walker {
             }
             let mut matches = true;
             for (i, expected_idx) in target_param_type_idxs.iter().enumerate() {
-                let actual = read_u16_le(dex, list_off + i * 2) as u32;
+                let actual =
+                    bytes::u16_le(dex, list_off + i * 2).context("dex proto_id truncated")? as u32;
                 if actual != *expected_idx {
                     matches = false;
                     break;
@@ -1446,9 +1458,10 @@ pub(crate) mod dex_walker {
         }
         for idx in 0..class_defs_size {
             let entry_off = class_defs_off + idx * 32;
-            let class_idx = read_u32_le(dex, entry_off);
+            let class_idx = bytes::u32_le(dex, entry_off).context("dex class_def truncated")?;
             if class_idx == class_type_idx {
-                let class_data_off = read_u32_le(dex, entry_off + 24) as usize;
+                let class_data_off =
+                    bytes::u32_le(dex, entry_off + 24).context("dex class_def truncated")? as usize;
                 if class_data_off == 0 {
                     return Ok(None);
                 }
@@ -1489,7 +1502,8 @@ pub(crate) mod dex_walker {
             if (method_idx as usize) < method_ids_size {
                 let method_off = method_ids_off + (method_idx as usize) * 8;
                 if method_off + 8 <= dex.len() {
-                    let name_idx = read_u32_le(dex, method_off + 4);
+                    let name_idx =
+                        bytes::u32_le(dex, method_off + 4).context("dex method_id truncated")?;
                     let s = read_string_at_idx(dex, string_ids_size, string_ids_off, name_idx)?;
                     if s.as_deref() == Some("<clinit>") {
                         if code_off == 0 {
@@ -1520,7 +1534,8 @@ pub(crate) mod dex_walker {
         }
         for idx in 0..string_ids_size {
             let entry_off = string_ids_off + idx * 4;
-            let str_data_off = read_u32_le(dex, entry_off) as usize;
+            let str_data_off =
+                bytes::u32_le(dex, entry_off).context("dex string_id truncated")? as usize;
             if str_data_off >= dex.len() {
                 continue;
             }
@@ -1560,7 +1575,8 @@ pub(crate) mod dex_walker {
         if entry_off + 4 > dex.len() {
             return Ok(None);
         }
-        let str_data_off = read_u32_le(dex, entry_off) as usize;
+        let str_data_off =
+            bytes::u32_le(dex, entry_off).context("dex string_id truncated")? as usize;
         if str_data_off >= dex.len() {
             return Ok(None);
         }

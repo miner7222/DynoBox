@@ -47,11 +47,11 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
+use dynobox_core::bytes;
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 
 use crate::axml::parse_axml_elements;
-use crate::byte_io::{read_u16_le, read_u32_le, write_u16_le, write_u32_le};
 use crate::fuck_lgsi::dex_walker;
 use crate::zip_util::{crc32_ieee, parse_zip_central_directory};
 
@@ -191,7 +191,7 @@ fn find_unique_type_idx(dex: &[u8], h: &DexHeader, descriptor: &str) -> Result<O
     let mut found = None;
     for idx in 0..h.type_ids_size {
         let entry_off = h.type_ids_off + idx * 4;
-        if read_u32_le(dex, entry_off) == descriptor_idx {
+        if bytes::u32_le(dex, entry_off).context("dex type_id truncated")? == descriptor_idx {
             if found.is_some() {
                 return Ok(None);
             }
@@ -239,9 +239,9 @@ fn resolve_field_idx(
 
     for idx in 0..h.field_ids_size {
         let off = h.field_ids_off + idx * 8;
-        if u32::from(read_u16_le(dex, off)) == class_idx
-            && u32::from(read_u16_le(dex, off + 2)) == type_idx
-            && read_u32_le(dex, off + 4) == name_idx
+        if u32::from(bytes::u16_le(dex, off).context("dex field_id truncated")?) == class_idx
+            && u32::from(bytes::u16_le(dex, off + 2).context("dex field_id truncated")?) == type_idx
+            && bytes::u32_le(dex, off + 4).context("dex field_id truncated")? == name_idx
         {
             return Ok(u32::try_from(idx).ok());
         }
@@ -336,7 +336,8 @@ fn find_unique_encoded_method(
         if entry_off + 32 > dex.len() {
             return Ok(None);
         }
-        let class_data_off = read_u32_le(dex, entry_off + 24) as usize;
+        let class_data_off =
+            bytes::u32_le(dex, entry_off + 24).context("dex class_def truncated")? as usize;
         if class_data_off == 0 {
             continue;
         }
@@ -365,7 +366,7 @@ fn method_name_of_idx(dex: &[u8], h: &DexHeader, method_idx: u32) -> Result<Opti
     if method_off + 8 > dex.len() {
         return Ok(None);
     }
-    let name_idx = read_u32_le(dex, method_off + 4);
+    let name_idx = bytes::u32_le(dex, method_off + 4).context("dex method_id truncated")?;
     dex_walker::read_string_at_idx(dex, h.string_ids_size, h.string_ids_off, name_idx)
 }
 
@@ -380,8 +381,9 @@ fn proto_parameters_match(dex: &[u8], parameters_off: usize, expected: &[u32]) -
         .checked_add(4)
         .filter(|&end| end <= dex.len())
         .ok_or_else(|| anyhow!("dex proto parameter list header out of bounds"))?;
-    let list_size = usize::try_from(read_u32_le(dex, parameters_off))
-        .map_err(|_| anyhow!("dex proto parameter count exceeds address space"))?;
+    let list_size =
+        usize::try_from(bytes::u32_le(dex, parameters_off).context("dex type_list truncated")?)
+            .map_err(|_| anyhow!("dex proto parameter count exceeds address space"))?;
     if list_size != expected.len() {
         return Ok(false);
     }
@@ -421,10 +423,10 @@ fn find_unique_proto_idx(
     let mut found = None;
     for idx in 0..h.proto_ids_size {
         let off = h.proto_ids_off + idx * 12;
-        if read_u32_le(dex, off + 4) == ret_idx
+        if bytes::u32_le(dex, off + 4).context("dex proto_id truncated")? == ret_idx
             && proto_parameters_match(
                 dex,
-                usize::try_from(read_u32_le(dex, off + 8))
+                usize::try_from(bytes::u32_le(dex, off + 8).context("dex proto_id truncated")?)
                     .map_err(|_| anyhow!("dex proto parameters offset exceeds address space"))?,
                 &param_idxs,
             )?
@@ -460,9 +462,10 @@ fn resolve_unique_method_idx(
     let mut found = None;
     for idx in 0..h.method_ids_size {
         let off = h.method_ids_off + idx * 8;
-        if u32::from(read_u16_le(dex, off)) == class_type_idx
-            && u32::from(read_u16_le(dex, off + 2)) == proto_idx
-            && read_u32_le(dex, off + 4) == name_idx
+        if u32::from(bytes::u16_le(dex, off).context("dex method_id truncated")?) == class_type_idx
+            && u32::from(bytes::u16_le(dex, off + 2).context("dex method_id truncated")?)
+                == proto_idx
+            && bytes::u32_le(dex, off + 4).context("dex method_id truncated")? == name_idx
         {
             if found.is_some() {
                 return Ok(None);
@@ -599,7 +602,8 @@ pub fn build_shared_code_index(dex: &[u8]) -> Result<std::rc::Rc<SharedCodeIndex
             if entry_off + 32 > dex.len() {
                 break;
             }
-            let class_data_off = read_u32_le(dex, entry_off + 24) as usize;
+            let class_data_off =
+                bytes::u32_le(dex, entry_off + 24).context("dex class_def truncated")? as usize;
             if class_data_off == 0 || class_data_off >= dex.len() {
                 continue;
             }
@@ -657,7 +661,8 @@ fn code_off_is_shared(dex: &[u8], h: &DexHeader, code_off: usize) -> Result<bool
             break;
         }
         // class_data_off is at class_def + 24.
-        let class_data_off = read_u32_le(dex, entry_off + 24) as usize;
+        let class_data_off =
+            bytes::u32_le(dex, entry_off + 24).context("dex class_def truncated")? as usize;
         if class_data_off == 0 || class_data_off >= dex.len() {
             continue;
         }
@@ -748,9 +753,9 @@ fn validate_code_item_tail(
     }
 
     for try_off in (tail_off..tries_end).step_by(8) {
-        let start_addr = read_u32_le(dex, try_off);
-        let insn_count = u32::from(read_u16_le(dex, try_off + 4));
-        let handler_off = usize::from(read_u16_le(dex, try_off + 6));
+        let start_addr = bytes::u32_le(dex, try_off)?;
+        let insn_count = u32::from(bytes::u16_le(dex, try_off + 4)?);
+        let handler_off = usize::from(bytes::u16_le(dex, try_off + 6)?);
         if start_addr
             .checked_add(insn_count)
             .is_none_or(|end| end > insns_size)
@@ -766,17 +771,17 @@ fn code_item_shape(dex: &[u8], h: &DexHeader, code_off: usize) -> Option<CodeIte
     if code_off == 0 || code_off % 4 != 0 || code_off.checked_add(16)? > dex.len() {
         return None;
     }
-    let insns_size = read_u32_le(dex, code_off + 12);
+    let insns_size = bytes::u32_le(dex, code_off + 12)?;
     let insns_bytes = usize::try_from(insns_size).ok()?.checked_mul(2)?;
     let tail_off = code_off.checked_add(16)?.checked_add(insns_bytes)?;
     if tail_off > dex.len() {
         return None;
     }
     let shape = CodeItemShape {
-        registers_size: read_u16_le(dex, code_off),
-        ins_size: read_u16_le(dex, code_off + 2),
-        outs_size: read_u16_le(dex, code_off + 4),
-        tries_size: read_u16_le(dex, code_off + 6),
+        registers_size: bytes::u16_le(dex, code_off)?,
+        ins_size: bytes::u16_le(dex, code_off + 2)?,
+        outs_size: bytes::u16_le(dex, code_off + 4)?,
+        tries_size: bytes::u16_le(dex, code_off + 6)?,
         insns_size,
     };
     validate_code_item_tail(dex, h, tail_off, insns_size, shape.tries_size)?;
@@ -1098,7 +1103,7 @@ pub fn patch_method_code(
         return Ok(false);
     }
 
-    let insns_size = read_u32_le(dex, code_off + 12) as usize;
+    let insns_size = bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
     let insns_bytes = insns_size
         .checked_mul(2)
         .ok_or_else(|| anyhow!("method instruction size overflow"))?;
@@ -1338,12 +1343,13 @@ pub fn force_preference_controller_hidden(
         return Ok(false);
     }
 
-    let registers_size = read_u16_le(dex, code_off);
-    let ins_size = read_u16_le(dex, code_off + 2);
-    let outs_size = read_u16_le(dex, code_off + 4);
-    let tries_size = read_u16_le(dex, code_off + 6);
-    let debug_info_off = read_u32_le(dex, code_off + 8) as usize;
-    let insns_size = read_u32_le(dex, code_off + 12) as usize;
+    let registers_size = bytes::u16_le(dex, code_off).context("dex code_item truncated")?;
+    let ins_size = bytes::u16_le(dex, code_off + 2).context("dex code_item truncated")?;
+    let outs_size = bytes::u16_le(dex, code_off + 4).context("dex code_item truncated")?;
+    let tries_size = bytes::u16_le(dex, code_off + 6).context("dex code_item truncated")?;
+    let debug_info_off =
+        bytes::u32_le(dex, code_off + 8).context("dex code_item truncated")? as usize;
+    let insns_size = bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
     if registers_size != 3
         || ins_size != 2
         || outs_size != 2
@@ -1605,7 +1611,8 @@ fn type_descriptor_at(dex: &[u8], h: &DexHeader, type_idx: usize) -> Result<Opti
     if type_idx >= h.type_ids_size {
         return Ok(None);
     }
-    let string_idx = read_u32_le(dex, h.type_ids_off + type_idx * 4);
+    let string_idx =
+        bytes::u32_le(dex, h.type_ids_off + type_idx * 4).context("dex type_id truncated")?;
     dex_walker::read_string_at_idx(dex, h.string_ids_size, h.string_ids_off, string_idx)
 }
 
@@ -1613,8 +1620,11 @@ fn proto_result_kind(dex: &[u8], h: &DexHeader, proto_idx: usize) -> Result<Opti
     if proto_idx >= h.proto_ids_size {
         return Ok(None);
     }
-    let return_type_idx = usize::try_from(read_u32_le(dex, h.proto_ids_off + proto_idx * 12 + 4))
-        .map_err(|_| anyhow!("dex return type index exceeds address space"))?;
+    let return_type_idx = usize::try_from(
+        bytes::u32_le(dex, h.proto_ids_off + proto_idx * 12 + 4)
+            .context("dex proto_id truncated")?,
+    )
+    .map_err(|_| anyhow!("dex return type index exceeds address space"))?;
     let Some(descriptor) = type_descriptor_at(dex, h, return_type_idx)? else {
         return Ok(None);
     };
@@ -1643,7 +1653,10 @@ fn producer_result_kind(
             if method_idx >= h.method_ids_size {
                 return Ok(None);
             }
-            usize::from(read_u16_le(dex, h.method_ids_off + method_idx * 8 + 2))
+            usize::from(
+                bytes::u16_le(dex, h.method_ids_off + method_idx * 8 + 2)
+                    .context("dex method_id truncated")?,
+            )
         }
         0xfa | 0xfb => usize::from(read_code_unit(insns, pc + 6).unwrap_or(u16::MAX)),
         // Resolving invoke-custom's encoded call-site prototype is deliberately
@@ -1789,10 +1802,10 @@ fn rewrite_method_body_const_int(dex: &mut [u8], code_off: usize, value: i32) ->
         return Ok(false);
     }
     // registers_size @ code_off+0 (u16). `const/4 v0` needs v0 to exist.
-    if read_u16_le(dex, code_off) < 1 {
+    if bytes::u16_le(dex, code_off).context("dex code_item truncated")? < 1 {
         return Ok(false);
     }
-    let insns_size = read_u32_le(dex, code_off + 12) as usize;
+    let insns_size = bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
     let insns_off = code_off + 16;
     let insns_end = match insns_off.checked_add(insns_size.checked_mul(2).unwrap_or(0)) {
         Some(e) if e <= dex.len() => e,
@@ -1901,10 +1914,10 @@ fn rewrite_method_body_const_string(
         return Ok(false);
     }
     // registers_size @ code_off+0 (u16). `const-string v0` needs v0 to exist.
-    if read_u16_le(dex, code_off) < 1 {
+    if bytes::u16_le(dex, code_off).context("dex code_item truncated")? < 1 {
         return Ok(false);
     }
-    let insns_size = read_u32_le(dex, code_off + 12) as usize;
+    let insns_size = bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
     let insns_off = code_off + 16;
     let insns_end = match insns_off.checked_add(insns_size.checked_mul(2).unwrap_or(0)) {
         Some(e) if e <= dex.len() => e,
@@ -1982,7 +1995,7 @@ fn rewrite_method_body_return_void(dex: &mut [u8], code_off: usize) -> Result<bo
     if code_off + 16 > dex.len() {
         return Ok(false);
     }
-    let insns_size = read_u32_le(dex, code_off + 12) as usize;
+    let insns_size = bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
     let insns_off = code_off + 16;
     let insns_end = match insns_off.checked_add(insns_size.checked_mul(2).unwrap_or(0)) {
         Some(e) if e <= dex.len() => e,
@@ -2068,8 +2081,9 @@ pub fn force_fragment_render_gone(
     }
 
     // Parameters occupy the last `ins_size` registers of `registers_size`.
-    let registers_size = u32::from(read_u16_le(dex, code_off));
-    let ins_size = u32::from(read_u16_le(dex, code_off + 2));
+    let registers_size =
+        u32::from(bytes::u16_le(dex, code_off).context("dex code_item truncated")?);
+    let ins_size = u32::from(bytes::u16_le(dex, code_off + 2).context("dex code_item truncated")?);
     if ins_size < 4 || registers_size < ins_size {
         return Ok(false);
     }
@@ -2106,7 +2120,7 @@ pub fn force_fragment_render_gone(
         replacement[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
     }
 
-    let insns_size = read_u32_le(dex, code_off + 12) as usize;
+    let insns_size = bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
     let insns_off = code_off + 16;
     let insns_end = match insns_off.checked_add(insns_size.checked_mul(2).unwrap_or(0)) {
         Some(e) if e <= dex.len() => e,
@@ -2123,7 +2137,7 @@ pub fn force_fragment_render_gone(
     // contiguous code-item walk (see `rewrite_method_body_return_void`), so
     // instead refuse a target that carries try/catch. Real `onCreateView` inflate
     // wrappers here have none.
-    if read_u16_le(dex, code_off + 6) != 0 {
+    if bytes::u16_le(dex, code_off + 6).context("dex code_item truncated")? != 0 {
         return Ok(false);
     }
 
@@ -2338,7 +2352,7 @@ fn rewrite_invoke_sites_filtered(
     if code_off + 16 > dex.len() {
         return Ok(0);
     }
-    let insns_size = read_u32_le(dex, code_off + 12) as usize;
+    let insns_size = bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
     let insns_off = code_off + 16;
     let insns_end = match insns_off.checked_add(insns_size.checked_mul(2).unwrap_or(0)) {
         Some(e) if e <= dex.len() => e,
@@ -2362,7 +2376,8 @@ fn rewrite_invoke_sites_filtered(
         // 0x71 static / 0x72 interface) carries the method idx at pc+2, so match
         // the whole family — a getter is reached by whichever kind its class uses.
         if (0x6e..=0x72).contains(&opcode) && pc + 8 <= insns_end {
-            let method_idx = u32::from(read_u16_le(dex, pc + 2));
+            let method_idx =
+                u32::from(bytes::u16_le(dex, pc + 2).context("dex instruction truncated")?);
             if method_idx == target_method_idx && dex[pc + 6] == 0x0A {
                 let rewrite = site_index.is_none_or(|index| *seen_sites == index);
                 *seen_sites += 1;
@@ -2476,7 +2491,8 @@ pub fn force_nop_anchored_invoke(
         if code_off + 16 > dex.len() {
             continue;
         }
-        let insns_size = read_u32_le(dex, code_off + 12) as usize;
+        let insns_size =
+            bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
         let insns_off = code_off + 16;
         let insns_end = match insns_off.checked_add(insns_size.checked_mul(2).unwrap_or(0)) {
             Some(e) if e <= dex.len() => e,
@@ -2508,9 +2524,9 @@ fn read_const_int(dex: &[u8], opcode: u8, pc: usize) -> Option<i32> {
                 i32::from(raw)
             })
         }
-        0x13 => Some(i32::from(read_u16_le(dex, pc + 2) as i16)),
-        0x14 => Some(read_u32_le(dex, pc + 2) as i32),
-        0x15 => Some((read_u16_le(dex, pc + 2) as i16 as i32) << 16),
+        0x13 => Some(i32::from(bytes::u16_le(dex, pc + 2)? as i16)),
+        0x14 => Some(bytes::u32_le(dex, pc + 2)? as i32),
+        0x15 => Some((bytes::u16_le(dex, pc + 2)? as i16 as i32) << 16),
         _ => None,
     }
 }
@@ -2520,8 +2536,8 @@ fn read_const_int(dex: &[u8], opcode: u8, pc: usize) -> Option<i32> {
 /// other opcode.
 fn read_const_string_idx(dex: &[u8], opcode: u8, pc: usize) -> Option<u32> {
     match opcode {
-        0x1a => Some(u32::from(read_u16_le(dex, pc + 2))),
-        0x1b => Some(read_u32_le(dex, pc + 2)),
+        0x1a => Some(u32::from(bytes::u16_le(dex, pc + 2)?)),
+        0x1b => Some(bytes::u32_le(dex, pc + 2)?),
         _ => None,
     }
 }
@@ -2564,7 +2580,7 @@ fn rewrite_first_anchored_invoke(
         }
 
         let is_target_invoke = matches!(opcode, 0x6e..=0x72 | 0x74..=0x78)
-            && u32::from(read_u16_le(dex, pc + 2)) == target_method_idx;
+            && bytes::u16_le(dex, pc + 2).map(u32::from) == Some(target_method_idx);
         if armed && is_target_invoke {
             let has_move_result = invoke_result_is_consumed(&dex[..insns_end], pc, width);
             if !has_move_result {
@@ -2648,7 +2664,7 @@ fn code_instruction_bounds(dex: &[u8], code_off: usize) -> Option<(usize, usize)
     if code_off + 16 > dex.len() {
         return None;
     }
-    let insns_size = read_u32_le(dex, code_off + 12) as usize;
+    let insns_size = bytes::u32_le(dex, code_off + 12)? as usize;
     let insns_off = code_off + 16;
     let bytes = insns_size.checked_mul(2)?;
     let insns_end = insns_off.checked_add(bytes)?;
@@ -2674,7 +2690,7 @@ fn rewrite_field_bool_sites(
         if pc + width > insns_end {
             break;
         }
-        if opcode == 0x55 && width == 4 && read_u16_le(dex, pc + 2) == target_field_idx {
+        if opcode == 0x55 && width == 4 && bytes::u16_le(dex, pc + 2) == Some(target_field_idx) {
             let result_reg = dex[pc + 1] & 0x0f;
             dex[pc] = 0x12; // const/4
             dex[pc + 1] = result_reg | (u8::from(value) << 4);
@@ -2762,7 +2778,7 @@ fn locate_intent_redirect_sites(
 
         let mut candidates = Vec::new();
         for &set_off in &insns[pos + 1..next_source] {
-            if dex[set_off] != 0x6e || read_u16_le(dex, set_off + 2) != set_action_idx {
+            if dex[set_off] != 0x6e || bytes::u16_le(dex, set_off + 2) != Some(set_action_idx) {
                 continue;
             }
             let Some(set_regs) = decode_invoke_35c_registers(dex, set_off) else {
@@ -2776,7 +2792,9 @@ fn locate_intent_redirect_sites(
                 continue;
             };
             for &start_off in &insns[set_pos + 1..next_source] {
-                if dex[start_off] != 0x6e || read_u16_le(dex, start_off + 2) != start_activity_idx {
+                if dex[start_off] != 0x6e
+                    || bytes::u16_le(dex, start_off + 2) != Some(start_activity_idx)
+                {
                     continue;
                 }
                 let Some(start_regs) = decode_invoke_35c_registers(dex, start_off) else {
@@ -2898,7 +2916,8 @@ pub fn redirect_intent_action_to_broadcast(
         if class_off + 32 > dex.len() {
             break;
         }
-        let class_data_off = read_u32_le(dex, class_off + 24) as usize;
+        let class_data_off =
+            bytes::u32_le(dex, class_off + 24).context("dex class_def truncated")? as usize;
         if class_data_off == 0 || class_data_off >= dex.len() {
             continue;
         }
@@ -2999,10 +3018,11 @@ pub fn force_method_broadcast_finish(
         return Ok(false);
     }
 
-    let registers_size = u32::from(read_u16_le(dex, code_off));
-    let ins_size = u32::from(read_u16_le(dex, code_off + 2));
-    let outs_size = u32::from(read_u16_le(dex, code_off + 4));
-    let tries_size = read_u16_le(dex, code_off + 6);
+    let registers_size =
+        u32::from(bytes::u16_le(dex, code_off).context("dex code_item truncated")?);
+    let ins_size = u32::from(bytes::u16_le(dex, code_off + 2).context("dex code_item truncated")?);
+    let outs_size = u32::from(bytes::u16_le(dex, code_off + 4).context("dex code_item truncated")?);
+    let tries_size = bytes::u16_le(dex, code_off + 6).context("dex code_item truncated")?;
     if tries_size != 0 {
         // Emitted body can throw (Intent construction / broadcast); refuse to
         // leave a leftover catch table aimed at the old register state.
@@ -3098,7 +3118,7 @@ pub fn force_method_broadcast_finish(
         p1 as u16,
     );
 
-    let insns_size = read_u32_le(dex, code_off + 12) as usize;
+    let insns_size = bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
     let insns_off = code_off + 16;
     let insns_end = match insns_off.checked_add(insns_size.checked_mul(2).unwrap_or(0)) {
         Some(e) if e <= dex.len() => e,
@@ -3203,7 +3223,7 @@ fn find_view_binding(
         // immediately followed by invoke-virtual (findViewById) + move-result.
         if opcode == 0x14
             && pc + 14 <= insns_end
-            && read_u32_le(dex, pc + 2) as i32 == view_id
+            && bytes::u32_le(dex, pc + 2)? as i32 == view_id
             && dex[pc + 6] == 0x6e
             && dex[pc + 12] == 0x0c
         {
@@ -3312,7 +3332,8 @@ pub fn force_view_gone(
         if code_off + 16 > dex.len() {
             continue;
         }
-        let insns_size = read_u32_le(dex, code_off + 12) as usize;
+        let insns_size =
+            bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
         let insns_off = code_off + 16;
         let insns_end = match insns_off.checked_add(insns_size.checked_mul(2).unwrap_or(0)) {
             Some(e) if e <= dex.len() => e,
@@ -3471,7 +3492,8 @@ pub fn force_remoteviews_gone(
         if code_off + 16 > dex.len() {
             continue;
         }
-        let insns_size = read_u32_le(dex, code_off + 12) as usize;
+        let insns_size =
+            bytes::u32_le(dex, code_off + 12).context("dex code_item truncated")? as usize;
         let insns_off = code_off + 16;
         let insns_end = match insns_off.checked_add(insns_size.checked_mul(2).unwrap_or(0)) {
             Some(e) if e <= dex.len() => e,
@@ -3515,7 +3537,7 @@ fn rewrite_remoteviews_gone(
         if pc + width > insns_end {
             return false;
         }
-        if opcode == 0x14 && read_u32_le(dex, pc + 2) as i32 == view_id {
+        if opcode == 0x14 && bytes::u32_le(dex, pc + 2).map(|v| v as i32) == Some(view_id) {
             let id_reg = dex[pc + 1];
             let load_off = pc + 6; // arg-load (2 units)
             let invoke_off = pc + 10; // invoke (3 units)
@@ -3632,8 +3654,10 @@ pub fn force_zip_entry_replace(
             data[payload.len()..].fill(0);
         }
         let new_crc = crc32_ieee(&zip_bytes[data_start..data_end]);
-        write_u32_le(zip_bytes, local_crc_off, new_crc);
-        write_u32_le(zip_bytes, cd_crc_off, new_crc);
+        bytes::put_u32_le(zip_bytes, local_crc_off, new_crc)
+            .context("ZIP local header CRC field out of range")?;
+        bytes::put_u32_le(zip_bytes, cd_crc_off, new_crc)
+            .context("ZIP central directory CRC field out of range")?;
     }
     Ok(true)
 }
@@ -4155,15 +4179,20 @@ pub(crate) fn commit_entry_rewrites(
                 .map_err(|_| anyhow!("zip extra length overflow"))?;
             let new_comp_len = u32::try_from(item.payload.len())
                 .map_err(|_| anyhow!("zip data length overflow"))?;
-            write_u16_le(zip_bytes, entry.local_header_offset + 28, new_extra_len);
-            write_u32_le(zip_bytes, entry.local_header_comp_size_offset, new_comp_len);
-            write_u32_le(zip_bytes, entry.cd_comp_size_offset, new_comp_len);
+            bytes::put_u16_le(zip_bytes, entry.local_header_offset + 28, new_extra_len)
+                .context("ZIP local header extra length field out of range")?;
+            bytes::put_u32_le(zip_bytes, entry.local_header_comp_size_offset, new_comp_len)
+                .context("ZIP local header compressed size field out of range")?;
+            bytes::put_u32_le(zip_bytes, entry.cd_comp_size_offset, new_comp_len)
+                .context("ZIP central directory compressed size field out of range")?;
         }
         // CRC covers the inflated content (zip CRCs are always over the
         // uncompressed bytes, whatever the storage method).
         let new_crc = item.uncomp_crc;
-        write_u32_le(zip_bytes, entry.local_header_crc_offset, new_crc);
-        write_u32_le(zip_bytes, entry.cd_crc_offset, new_crc);
+        bytes::put_u32_le(zip_bytes, entry.local_header_crc_offset, new_crc)
+            .context("ZIP local header CRC field out of range")?;
+        bytes::put_u32_le(zip_bytes, entry.cd_crc_offset, new_crc)
+            .context("ZIP central directory CRC field out of range")?;
         if let Some((dd_crc_off, dd_comp_off)) = item.descriptor {
             let comp_len = if item.was_deflated {
                 item.payload.len()
@@ -4172,8 +4201,10 @@ pub(crate) fn commit_entry_rewrites(
             };
             let comp_len =
                 u32::try_from(comp_len).map_err(|_| anyhow!("zip data length overflow"))?;
-            write_u32_le(zip_bytes, dd_crc_off, new_crc);
-            write_u32_le(zip_bytes, dd_comp_off, comp_len);
+            bytes::put_u32_le(zip_bytes, dd_crc_off, new_crc)
+                .context("ZIP data descriptor CRC field out of range")?;
+            bytes::put_u32_le(zip_bytes, dd_comp_off, comp_len)
+                .context("ZIP data descriptor compressed size field out of range")?;
         }
         patched += 1;
     }
