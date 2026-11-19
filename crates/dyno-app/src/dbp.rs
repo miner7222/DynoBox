@@ -2066,47 +2066,27 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
             proto,
             value,
             ..
-        } => {
-            let (ret, params) = parse_method_descriptor(proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            force_method_return_bool(dex, class, method, &ret, &param_refs, *value)
-        }
+        } => apply_method_const_bool(dex, class, method, proto, *value),
         DbpOp::MethodConstInt {
             class,
             method,
             proto,
             value,
             ..
-        } => {
-            let (ret, params) = parse_method_descriptor(proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            force_method_return_int(dex, class, method, &ret, &param_refs, *value)
-        }
+        } => apply_method_const_int(dex, class, method, proto, *value),
         DbpOp::MethodConstString {
             class,
             method,
             proto,
             value,
             ..
-        } => {
-            let (ret, params) = parse_method_descriptor(proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            force_method_return_const_string(dex, class, method, &ret, &param_refs, value)
-        }
+        } => apply_method_const_string(dex, class, method, proto, value),
         DbpOp::MethodNop {
             class,
             method,
             proto,
             ..
-        } => {
-            let (ret, params) = parse_method_descriptor(proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            force_method_return_void(dex, class, method, &ret, &param_refs)
-        }
+        } => apply_method_nop(dex, class, method, proto),
         DbpOp::MethodCodePatch {
             class,
             method,
@@ -2114,39 +2094,7 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
             symbols,
             replacements,
             ..
-        } => {
-            let (ret, params) = parse_method_descriptor(proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            let mut resolved_symbols = BTreeMap::new();
-            for symbol in symbols {
-                let Some(index) = resolve_code_symbol(dex, symbol)? else {
-                    return Ok(false);
-                };
-                resolved_symbols.insert(symbol.name().to_string(), index);
-            }
-            let mut decoded = Vec::with_capacity(replacements.len());
-            for replacement in replacements {
-                let from = parse_code_template(&replacement.from).map_err(anyhow::Error::msg)?;
-                let to = parse_code_template(&replacement.to).map_err(anyhow::Error::msg)?;
-                let Some(from) = materialize_code_template(&from, &resolved_symbols)? else {
-                    return Ok(false);
-                };
-                let Some(to) = materialize_code_template(&to, &resolved_symbols)? else {
-                    return Ok(false);
-                };
-                decoded.push((from, to, replacement.expected));
-            }
-            let code_replacements: Vec<MethodCodeReplacement<'_>> = decoded
-                .iter()
-                .map(|(from, to, expected)| MethodCodeReplacement {
-                    from,
-                    to,
-                    expected: *expected,
-                })
-                .collect();
-            patch_method_code(dex, class, method, &ret, &param_refs, &code_replacements)
-        }
+        } => apply_method_code_patch(dex, class, method, proto, symbols, replacements),
         DbpOp::MethodCodeRedirect {
             class,
             method,
@@ -2155,29 +2103,15 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
             donor_method,
             donor_proto,
             ..
-        } => {
-            let (target_ret, target_params) = parse_method_descriptor(proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
-            let (donor_ret, donor_params) = parse_method_descriptor(donor_proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{donor_proto}`"))?;
-            let target_param_refs: Vec<&str> = target_params.iter().map(String::as_str).collect();
-            let donor_param_refs: Vec<&str> = donor_params.iter().map(String::as_str).collect();
-            redirect_method_code(
-                dex,
-                DexMethodRef {
-                    class,
-                    name: method,
-                    ret: &target_ret,
-                    params: &target_param_refs,
-                },
-                DexMethodRef {
-                    class: donor_class,
-                    name: donor_method,
-                    ret: &donor_ret,
-                    params: &donor_param_refs,
-                },
-            )
-        }
+        } => apply_method_code_redirect(
+            dex,
+            class,
+            method,
+            proto,
+            donor_class,
+            donor_method,
+            donor_proto,
+        ),
         DbpOp::PreferenceControllerHide {
             class,
             preference_key,
@@ -2193,36 +2127,16 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
             site_index,
             value,
             ..
-        } => {
-            let (ret, params) = parse_method_descriptor(proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            let sites = if let Some(site_index) = site_index {
-                force_invoke_const_bool_at(
-                    dex,
-                    scan_class,
-                    scan_method.as_deref(),
-                    target_class,
-                    target_method,
-                    &ret,
-                    &param_refs,
-                    *value,
-                    *site_index,
-                )?
-            } else {
-                force_invoke_const_bool(
-                    dex,
-                    scan_class,
-                    scan_method.as_deref(),
-                    target_class,
-                    target_method,
-                    &ret,
-                    &param_refs,
-                    *value,
-                )?
-            };
-            Ok(sites > 0)
-        }
+        } => apply_invoke_const_bool(
+            dex,
+            scan_class,
+            scan_method,
+            target_class,
+            target_method,
+            proto,
+            *site_index,
+            *value,
+        ),
         DbpOp::InvokeConstInt {
             scan_class,
             scan_method,
@@ -2231,22 +2145,15 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
             proto,
             value,
             ..
-        } => {
-            let (ret, params) = parse_method_descriptor(proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            let sites = force_invoke_const_int(
-                dex,
-                scan_class,
-                scan_method.as_deref(),
-                target_class,
-                target_method,
-                &ret,
-                &param_refs,
-                *value,
-            )?;
-            Ok(sites > 0)
-        }
+        } => apply_invoke_const_int(
+            dex,
+            scan_class,
+            scan_method,
+            target_class,
+            target_method,
+            proto,
+            *value,
+        ),
         DbpOp::FieldConstBool {
             scan_class,
             scan_method,
@@ -2254,17 +2161,14 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
             target_field,
             value,
             ..
-        } => {
-            let sites = force_field_const_bool(
-                dex,
-                scan_class,
-                scan_method.as_deref(),
-                target_class,
-                target_field,
-                *value,
-            )?;
-            Ok(sites > 0)
-        }
+        } => apply_field_const_bool(
+            dex,
+            scan_class,
+            scan_method,
+            target_class,
+            target_field,
+            *value,
+        ),
         DbpOp::IntentActionBroadcast {
             from_action,
             to_action,
@@ -2277,20 +2181,7 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
             super_class,
             action,
             ..
-        } => {
-            let (ret, params) = parse_method_descriptor(proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            force_method_broadcast_finish(
-                dex,
-                class,
-                method,
-                &ret,
-                &param_refs,
-                super_class,
-                action,
-            )
-        }
+        } => apply_method_broadcast_finish(dex, class, method, proto, super_class, action),
         DbpOp::FragmentHide {
             class,
             method,
@@ -2306,41 +2197,23 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
             anchor_string,
             anchor_int,
             ..
-        } => {
-            let (ret, params) = parse_method_descriptor(proto)
-                .ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
-            let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
-            let anchor = match (anchor_string.as_deref(), anchor_int) {
-                (Some(s), None) => NopAnchor::Str(s),
-                (None, Some(v)) => NopAnchor::Int(*v),
-                _ => {
-                    return Err(anyhow!(
-                        "nop_invoke requires exactly one of `anchor_string` / `anchor_int`"
-                    ));
-                }
-            };
-            let sites = force_nop_anchored_invoke(
-                dex,
-                scan_class,
-                scan_method,
-                target_class,
-                target_method,
-                &ret,
-                &param_refs,
-                anchor,
-            )?;
-            Ok(sites > 0)
-        }
+        } => apply_nop_invoke(
+            dex,
+            scan_class,
+            scan_method,
+            target_class,
+            target_method,
+            proto,
+            anchor_string,
+            anchor_int,
+        ),
         DbpOp::ForceViewGone {
             scan_class,
             scan_method,
             view_ids,
             scratch_reg,
             ..
-        } => {
-            let hidden = force_view_gone(dex, scan_class, scan_method, view_ids, *scratch_reg)?;
-            Ok(hidden > 0)
-        }
+        } => apply_force_view_gone(dex, scan_class, scan_method, view_ids, *scratch_reg),
         DbpOp::RemoteviewsHide {
             scan_class,
             scan_method,
@@ -2348,17 +2221,14 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
             rv_reg,
             scratch_reg,
             ..
-        } => {
-            let hit = force_remoteviews_gone(
-                dex,
-                scan_class,
-                scan_method,
-                *view_id,
-                *rv_reg,
-                *scratch_reg,
-            )?;
-            Ok(hit > 0)
-        }
+        } => apply_remoteviews_hide(
+            dex,
+            scan_class,
+            scan_method,
+            *view_id,
+            *rv_reg,
+            *scratch_reg,
+        ),
         DbpOp::ResourceBool { .. } | DbpOp::ResourceDimen { .. } => Ok(false),
         DbpOp::TextReplace { .. } | DbpOp::OtaCert { .. } => Ok(false),
         // File-level ops: handled against whole-archive bytes in
@@ -2369,6 +2239,296 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
         | DbpOp::LayoutIntAttribute { .. }
         | DbpOp::PermissionProtection { .. } => Ok(false),
     }
+}
+
+/// Apply one `method_const_bool` op to a dex slice.
+fn apply_method_const_bool(
+    dex: &mut [u8],
+    class: &str,
+    method: &str,
+    proto: &str,
+    value: bool,
+) -> Result<bool> {
+    let (ret, params) =
+        parse_method_descriptor(proto).ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
+    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    force_method_return_bool(dex, class, method, &ret, &param_refs, value)
+}
+
+/// Apply one `method_const_int` op to a dex slice.
+fn apply_method_const_int(
+    dex: &mut [u8],
+    class: &str,
+    method: &str,
+    proto: &str,
+    value: i32,
+) -> Result<bool> {
+    let (ret, params) =
+        parse_method_descriptor(proto).ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
+    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    force_method_return_int(dex, class, method, &ret, &param_refs, value)
+}
+
+/// Apply one `method_const_string` op to a dex slice.
+fn apply_method_const_string(
+    dex: &mut [u8],
+    class: &str,
+    method: &str,
+    proto: &str,
+    value: &str,
+) -> Result<bool> {
+    let (ret, params) =
+        parse_method_descriptor(proto).ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
+    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    force_method_return_const_string(dex, class, method, &ret, &param_refs, value)
+}
+
+/// Apply one `method_nop` op to a dex slice.
+fn apply_method_nop(dex: &mut [u8], class: &str, method: &str, proto: &str) -> Result<bool> {
+    let (ret, params) =
+        parse_method_descriptor(proto).ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
+    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    force_method_return_void(dex, class, method, &ret, &param_refs)
+}
+
+/// Apply one `method_code_patch` op to a dex slice.
+fn apply_method_code_patch(
+    dex: &mut [u8],
+    class: &str,
+    method: &str,
+    proto: &str,
+    symbols: &[DbpCodeSymbol],
+    replacements: &[DbpCodeReplacement],
+) -> Result<bool> {
+    let (ret, params) =
+        parse_method_descriptor(proto).ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
+    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    let mut resolved_symbols = BTreeMap::new();
+    for symbol in symbols {
+        let Some(index) = resolve_code_symbol(dex, symbol)? else {
+            return Ok(false);
+        };
+        resolved_symbols.insert(symbol.name().to_string(), index);
+    }
+    let mut decoded = Vec::with_capacity(replacements.len());
+    for replacement in replacements {
+        let from = parse_code_template(&replacement.from).map_err(anyhow::Error::msg)?;
+        let to = parse_code_template(&replacement.to).map_err(anyhow::Error::msg)?;
+        let Some(from) = materialize_code_template(&from, &resolved_symbols)? else {
+            return Ok(false);
+        };
+        let Some(to) = materialize_code_template(&to, &resolved_symbols)? else {
+            return Ok(false);
+        };
+        decoded.push((from, to, replacement.expected));
+    }
+    let code_replacements: Vec<MethodCodeReplacement<'_>> = decoded
+        .iter()
+        .map(|(from, to, expected)| MethodCodeReplacement {
+            from,
+            to,
+            expected: *expected,
+        })
+        .collect();
+    patch_method_code(dex, class, method, &ret, &param_refs, &code_replacements)
+}
+
+/// Apply one `method_code_redirect` op to a dex slice.
+fn apply_method_code_redirect(
+    dex: &mut [u8],
+    class: &str,
+    method: &str,
+    proto: &str,
+    donor_class: &str,
+    donor_method: &str,
+    donor_proto: &str,
+) -> Result<bool> {
+    let (target_ret, target_params) =
+        parse_method_descriptor(proto).ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
+    let (donor_ret, donor_params) = parse_method_descriptor(donor_proto)
+        .ok_or_else(|| anyhow!("invalid descriptor `{donor_proto}`"))?;
+    let target_param_refs: Vec<&str> = target_params.iter().map(String::as_str).collect();
+    let donor_param_refs: Vec<&str> = donor_params.iter().map(String::as_str).collect();
+    redirect_method_code(
+        dex,
+        DexMethodRef {
+            class,
+            name: method,
+            ret: &target_ret,
+            params: &target_param_refs,
+        },
+        DexMethodRef {
+            class: donor_class,
+            name: donor_method,
+            ret: &donor_ret,
+            params: &donor_param_refs,
+        },
+    )
+}
+
+/// Apply one `invoke_const_bool` op to a dex slice.
+#[allow(clippy::too_many_arguments)]
+fn apply_invoke_const_bool(
+    dex: &mut [u8],
+    scan_class: &str,
+    scan_method: &Option<String>,
+    target_class: &str,
+    target_method: &str,
+    proto: &str,
+    site_index: Option<usize>,
+    value: bool,
+) -> Result<bool> {
+    let (ret, params) =
+        parse_method_descriptor(proto).ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
+    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    let sites = if let Some(site_index) = site_index {
+        force_invoke_const_bool_at(
+            dex,
+            scan_class,
+            scan_method.as_deref(),
+            target_class,
+            target_method,
+            &ret,
+            &param_refs,
+            value,
+            site_index,
+        )?
+    } else {
+        force_invoke_const_bool(
+            dex,
+            scan_class,
+            scan_method.as_deref(),
+            target_class,
+            target_method,
+            &ret,
+            &param_refs,
+            value,
+        )?
+    };
+    Ok(sites > 0)
+}
+
+/// Apply one `invoke_const_int` op to a dex slice.
+fn apply_invoke_const_int(
+    dex: &mut [u8],
+    scan_class: &str,
+    scan_method: &Option<String>,
+    target_class: &str,
+    target_method: &str,
+    proto: &str,
+    value: i32,
+) -> Result<bool> {
+    let (ret, params) =
+        parse_method_descriptor(proto).ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
+    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    let sites = force_invoke_const_int(
+        dex,
+        scan_class,
+        scan_method.as_deref(),
+        target_class,
+        target_method,
+        &ret,
+        &param_refs,
+        value,
+    )?;
+    Ok(sites > 0)
+}
+
+/// Apply one `field_const_bool` op to a dex slice.
+fn apply_field_const_bool(
+    dex: &mut [u8],
+    scan_class: &str,
+    scan_method: &Option<String>,
+    target_class: &str,
+    target_field: &str,
+    value: bool,
+) -> Result<bool> {
+    let sites = force_field_const_bool(
+        dex,
+        scan_class,
+        scan_method.as_deref(),
+        target_class,
+        target_field,
+        value,
+    )?;
+    Ok(sites > 0)
+}
+
+/// Apply one `method_broadcast_finish` op to a dex slice.
+fn apply_method_broadcast_finish(
+    dex: &mut [u8],
+    class: &str,
+    method: &str,
+    proto: &str,
+    super_class: &str,
+    action: &str,
+) -> Result<bool> {
+    let (ret, params) =
+        parse_method_descriptor(proto).ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
+    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    force_method_broadcast_finish(dex, class, method, &ret, &param_refs, super_class, action)
+}
+
+/// Apply one `nop_invoke` op to a dex slice.
+#[allow(clippy::too_many_arguments)]
+fn apply_nop_invoke(
+    dex: &mut [u8],
+    scan_class: &str,
+    scan_method: &str,
+    target_class: &str,
+    target_method: &str,
+    proto: &str,
+    anchor_string: &Option<String>,
+    anchor_int: &Option<i32>,
+) -> Result<bool> {
+    let (ret, params) =
+        parse_method_descriptor(proto).ok_or_else(|| anyhow!("invalid descriptor `{proto}`"))?;
+    let param_refs: Vec<&str> = params.iter().map(String::as_str).collect();
+    let anchor = match (anchor_string.as_deref(), anchor_int) {
+        (Some(s), None) => NopAnchor::Str(s),
+        (None, Some(v)) => NopAnchor::Int(*v),
+        _ => {
+            return Err(anyhow!(
+                "nop_invoke requires exactly one of `anchor_string` / `anchor_int`"
+            ));
+        }
+    };
+    let sites = force_nop_anchored_invoke(
+        dex,
+        scan_class,
+        scan_method,
+        target_class,
+        target_method,
+        &ret,
+        &param_refs,
+        anchor,
+    )?;
+    Ok(sites > 0)
+}
+
+/// Apply one `force_view_gone` op to a dex slice.
+fn apply_force_view_gone(
+    dex: &mut [u8],
+    scan_class: &str,
+    scan_method: &str,
+    view_ids: &[i32],
+    scratch_reg: u8,
+) -> Result<bool> {
+    let hidden = force_view_gone(dex, scan_class, scan_method, view_ids, scratch_reg)?;
+    Ok(hidden > 0)
+}
+
+/// Apply one `remoteviews_hide` op to a dex slice.
+fn apply_remoteviews_hide(
+    dex: &mut [u8],
+    scan_class: &str,
+    scan_method: &str,
+    view_id: i32,
+    rv_reg: u8,
+    scratch_reg: u8,
+) -> Result<bool> {
+    let hit = force_remoteviews_gone(dex, scan_class, scan_method, view_id, rv_reg, scratch_reg)?;
+    Ok(hit > 0)
 }
 
 const RES_STRING_POOL_TYPE: u16 = 0x0001;
