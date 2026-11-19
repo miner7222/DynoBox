@@ -1402,22 +1402,114 @@ where
         stage: StageKind::Apply,
     });
     let apply_started = std::time::Instant::now();
-    let mut payload_bytes: u64 = 0;
-    let mut written_bytes: u64 = 0;
-    let mut ops_seconds = 0.0f64;
-    let mut digest_seconds = 0.0f64;
-    let mut unpack_seconds = 0.0f64;
 
     recreate_dir_safe(out_dir, &[input])?;
 
     let catalog = dynobox_xml::XmlCatalog::from_dir(input)?;
     let super_layout = load_super_layout(&catalog, input)?;
 
-    let auto_unpack_dir = scratch_dir.join("_auto_unpack_super");
-    let mut auto_unpack_announced = false;
-    let mut auto_unpack_stage_open = false;
+    let mut run = ApplyRun {
+        input,
+        out_dir,
+        force_unpack,
+        catalog,
+        super_layout,
+        auto_unpack_dir: scratch_dir.join("_auto_unpack_super"),
+        auto_unpack_announced: false,
+        auto_unpack_stage_open: false,
+        payload_bytes: 0,
+        written_bytes: 0,
+        ops_seconds: 0.0,
+        digest_seconds: 0.0,
+        unpack_seconds: 0.0,
+    };
 
-    if let Some(layout) = &super_layout {
+    apply_initial_unpack(&mut run, events)?;
+
+    for (zip_index, zip_path) in ota_zips.iter().enumerate() {
+        apply_ota_zip(
+            &mut run,
+            zip_index,
+            zip_path,
+            ota_zips.len(),
+            scratch_dir,
+            events,
+        )?;
+    }
+
+    let elapsed = apply_started.elapsed().as_secs_f64();
+    let throughput = if elapsed > 0.0 {
+        run.written_bytes as f64 / elapsed / (1024.0 * 1024.0)
+    } else {
+        0.0
+    };
+    message(
+        events,
+        MessageLevel::Info,
+        format!(
+            "apply: payload data {:.1} GiB, wrote {:.1} GiB in {:.1}s ({:.0} MiB/s; ops {:.1}s, digest {:.1}s, unpack {:.1}s)",
+            gibibytes(run.payload_bytes),
+            gibibytes(run.written_bytes),
+            elapsed,
+            throughput,
+            run.ops_seconds,
+            run.digest_seconds,
+            run.unpack_seconds
+        ),
+    );
+
+    if run.auto_unpack_stage_open {
+        events.emit(ProgressEvent::StageCompleted {
+            stage: StageKind::AutoUnpack,
+        });
+    }
+
+    copy_rawprogram_xml_files(input, out_dir)?;
+
+    events.emit(ProgressEvent::StageCompleted {
+        stage: StageKind::Apply,
+    });
+    Ok(())
+}
+
+/// Apply-stage state shared by the phases of [`run_apply_stage`].
+struct ApplyRun<'a> {
+    input: &'a Path,
+    out_dir: &'a Path,
+    force_unpack: bool,
+    catalog: dynobox_xml::XmlCatalog,
+    super_layout: Option<dynobox_super::SuperLayout>,
+    auto_unpack_dir: PathBuf,
+    auto_unpack_announced: bool,
+    auto_unpack_stage_open: bool,
+    payload_bytes: u64,
+    written_bytes: u64,
+    ops_seconds: f64,
+    digest_seconds: f64,
+    unpack_seconds: f64,
+}
+
+/// One opened OTA payload, borrowed while its partitions are applied.
+#[derive(Clone, Copy)]
+struct ApplyPayload<'a> {
+    payload: &'a dynobox_payload::Payload,
+    metadata: &'a dynobox_payload::PayloadMetadata,
+    manifest: &'a dynobox_payload::payload::proto::DeltaArchiveManifest,
+    working_dir: &'a Path,
+}
+
+/// The forced super unpack (or the note that dynamic images will be unpacked
+/// lazily) that runs before any OTA is applied.
+fn apply_initial_unpack<S>(run: &mut ApplyRun<'_>, events: &mut S) -> anyhow::Result<()>
+where
+    S: EventSink + ?Sized,
+{
+    let input = run.input;
+    let force_unpack = run.force_unpack;
+    let catalog = &run.catalog;
+    let auto_unpack_dir = &run.auto_unpack_dir;
+
+    if let Some(layout) = &run.super_layout {
         if force_unpack {
             events.emit(ProgressEvent::StageStarted {
                 stage: StageKind::AutoUnpack,
@@ -1440,7 +1532,7 @@ where
                 events,
                 StageKind::AutoUnpack,
                 layout,
-                &auto_unpack_dir,
+                auto_unpack_dir,
                 None,
                 total_partitions,
             )?;
@@ -1452,13 +1544,13 @@ where
             events.emit(ProgressEvent::StageCompleted {
                 stage: StageKind::AutoUnpack,
             });
-            auto_unpack_announced = true;
+            run.auto_unpack_announced = true;
         } else {
             let missing_dynamic_count = layout
                 .dynamic_partition_names()
                 .into_iter()
                 .filter(|name| {
-                    let candidates = resolve_partition_source_candidates(&catalog, name);
+                    let candidates = resolve_partition_source_candidates(catalog, name);
                     find_existing_filename_in_dir(input, &candidates).is_none()
                 })
                 .count();
@@ -1480,302 +1572,236 @@ where
             "unpack: no super layout; continuing without forced unpack".to_string(),
         );
     }
+    Ok(())
+}
 
-    for (zip_index, zip_path) in ota_zips.iter().enumerate() {
-        message(
-            events,
-            MessageLevel::Info,
-            format!(
-                "apply: {} ({}/{})",
-                zip_path.display(),
-                zip_index + 1,
-                ota_zips.len()
-            ),
-        );
+/// Open one OTA zip and apply every partition its payload carries.
+fn apply_ota_zip<S>(
+    run: &mut ApplyRun<'_>,
+    zip_index: usize,
+    zip_path: &Path,
+    zip_count: usize,
+    scratch_dir: &Path,
+    events: &mut S,
+) -> anyhow::Result<()>
+where
+    S: EventSink + ?Sized,
+{
+    message(
+        events,
+        MessageLevel::Info,
+        format!(
+            "apply: {} ({}/{})",
+            zip_path.display(),
+            zip_index + 1,
+            zip_count
+        ),
+    );
 
-        let working_dir = scratch_dir.join(format!("working_ota_{}", zip_index));
-        std::fs::create_dir_all(&working_dir)?;
-        let payload = dynobox_payload::Payload::open_ota(zip_path, &working_dir)?;
-        let metadata = dynobox_payload::parse_payload_metadata_from(&payload)?;
-        let manifest = dynobox_payload::read_manifest(&payload, &metadata)?;
-        payload_bytes = payload_bytes.saturating_add(
-            manifest
-                .partitions
-                .iter()
-                .flat_map(|partition| partition.operations.iter())
-                .map(|op| op.data_length.unwrap_or(0))
-                .sum::<u64>(),
-        );
-        written_bytes = written_bytes.saturating_add(
-            metadata
-                .partitions
-                .iter()
-                .map(|partition| partition.new_size)
-                .sum::<u64>(),
-        );
+    let working_dir = scratch_dir.join(format!("working_ota_{}", zip_index));
+    std::fs::create_dir_all(&working_dir)?;
+    let payload = dynobox_payload::Payload::open_ota(zip_path, &working_dir)?;
+    let metadata = dynobox_payload::parse_payload_metadata_from(&payload)?;
+    let manifest = dynobox_payload::read_manifest(&payload, &metadata)?;
+    run.payload_bytes = run.payload_bytes.saturating_add(
+        manifest
+            .partitions
+            .iter()
+            .flat_map(|partition| partition.operations.iter())
+            .map(|op| op.data_length.unwrap_or(0))
+            .sum::<u64>(),
+    );
+    run.written_bytes = run.written_bytes.saturating_add(
+        metadata
+            .partitions
+            .iter()
+            .map(|partition| partition.new_size)
+            .sum::<u64>(),
+    );
 
-        message(
-            events,
-            MessageLevel::Info,
-            format!(
-                "apply: payload version {}, block size {}, {} partitions",
-                metadata.version,
-                metadata.block_size,
-                metadata.partitions.len()
-            ),
-        );
+    message(
+        events,
+        MessageLevel::Info,
+        format!(
+            "apply: payload version {}, block size {}, {} partitions",
+            metadata.version,
+            metadata.block_size,
+            metadata.partitions.len()
+        ),
+    );
 
-        for (partition_index, p_info) in metadata.partitions.iter().enumerate() {
-            validate_partition_digest_metadata(
-                p_info.old_size,
-                &p_info.old_hash,
-                &format!("old partition `{}`", p_info.name),
-            )?;
-            validate_partition_digest_metadata(
-                p_info.new_size,
-                &p_info.new_hash,
-                &format!("new partition `{}`", p_info.name),
-            )?;
+    let ctx = ApplyPayload {
+        payload: &payload,
+        metadata: &metadata,
+        manifest: &manifest,
+        working_dir: &working_dir,
+    };
+    for (partition_index, p_info) in metadata.partitions.iter().enumerate() {
+        apply_payload_partition(run, ctx, partition_index, p_info, events)?;
+    }
+    Ok(())
+}
 
-            let split_fragments = find_split_source_fragments(&catalog, &p_info.name);
-            // Split layouts are honored even when the payload carries no source
-            // image. Full OTAs omit `old_partition_info` (`old_size == 0`) and
-            // emit only REPLACE operations, so the patcher never opens a source
-            // file; the fragment re-split is still required, because writing the
-            // dense post-OTA image over `name_1.img` (the previous fallback)
-            // leaves the flashing XML pointing at a 24 KB slice of a 512 MB
-            // file while `name_2..N.img` keep the pre-OTA bytes.
-            if !split_fragments.is_empty() {
-                let all_present = split_fragments.iter().all(|f| {
-                    input.join(&f.filename).exists() || out_dir.join(&f.filename).exists()
-                });
-                if all_present {
-                    let recon_src = working_dir.join(format!("{}_split_src.img", p_info.name));
-                    if p_info.old_size > 0 {
-                        message(
-                            events,
-                            MessageLevel::Info,
-                            format!(
-                                "apply {}: reconstructing {} fragments (split source)",
-                                p_info.name,
-                                split_fragments.len()
-                            ),
-                        );
-                        let src_base = if split_fragments
-                            .iter()
-                            .all(|f| out_dir.join(&f.filename).exists())
-                        {
-                            out_dir
-                        } else {
-                            input
-                        };
-                        reconstruct_split_source(
-                            &split_fragments,
-                            src_base,
-                            p_info.old_size,
-                            &recon_src,
-                        )?;
-                    } else {
-                        message(
-                            events,
-                            MessageLevel::Info,
-                            format!(
-                                "apply {}: re-splitting into {} fragments (payload carries no source image)",
-                                p_info.name,
-                                split_fragments.len()
-                            ),
-                        );
-                    }
-                    let temp_new = working_dir.join(format!("{}_new.img", p_info.name));
-                    apply_payload_with_event_progress(
-                        events,
-                        StageKind::Apply,
-                        &p_info.name,
-                        &payload,
-                        &metadata,
-                        &manifest,
-                        &recon_src,
-                        &temp_new,
-                        metadata.block_size,
-                    )?;
-                    verify_applied_partition_digests_with_event_progress(
-                        events,
-                        partition_index + 1,
-                        metadata.partitions.len(),
-                        &p_info.name,
-                        PartitionDigestSpec {
-                            path: &temp_new,
-                            size: p_info.new_size,
-                            hash: &p_info.new_hash,
-                            label: &format!(
-                                "new partition `{}` (split reconstruction)",
-                                p_info.name
-                            ),
-                            size_policy: PartitionSizePolicy::Exact,
-                        },
-                        PartitionDigestSpec {
-                            path: &recon_src,
-                            size: p_info.old_size,
-                            hash: &p_info.old_hash,
-                            label: &format!("old partition `{}` (split source)", p_info.name),
-                            size_policy: PartitionSizePolicy::AllowSourceContainer,
-                        },
-                    )?;
-                    let sector_size = split_fragments[0].sector_size;
-                    let fragments = if split_layout_covers_image(
-                        &temp_new,
-                        &split_fragments,
-                        sector_size,
-                    )? {
-                        split_fragments.clone()
-                    } else {
-                        let retiled = retiled_fragments(&split_fragments, p_info.new_size);
-                        message(
-                            events,
-                            MessageLevel::Info,
-                            format!(
-                                "apply {}: vendor chunk layout no longer covers the image; retiling {} chunks across the whole {:.1} MiB partition",
-                                p_info.name,
-                                retiled.len(),
-                                p_info.new_size as f64 / (1024.0 * 1024.0)
-                            ),
-                        );
-                        let rewritten =
-                            rewrite_split_layout_xmls(input, out_dir, &split_fragments, &retiled)?;
-                        if !rewritten.is_empty() {
-                            message(
-                                events,
-                                MessageLevel::Info,
-                                format!(
-                                    "apply {}: rewrote {} flashing XML(s) for the new chunk layout",
-                                    p_info.name,
-                                    rewritten.len()
-                                ),
-                            );
-                        }
-                        retiled
-                    };
-                    split_new_image_to_fragments(&temp_new, &fragments, out_dir)?;
-                    if let Some(rebuilt) = regenerate_whole_partition_image(
-                        &temp_new,
-                        &fragments,
-                        &p_info.name,
-                        p_info.new_size,
-                        input,
-                        out_dir,
-                    )? {
-                        message(
-                            events,
-                            MessageLevel::Info,
-                            format!("apply {}: rebuilt {}", p_info.name, rebuilt),
-                        );
-                    }
-                    let _ = std::fs::remove_file(&recon_src);
-                    let _ = std::fs::remove_file(&temp_new);
-                    continue;
-                }
+/// Apply one payload partition: through its split layout when it has one,
+/// otherwise onto the resolved whole-partition source image.
+fn apply_payload_partition<S>(
+    run: &mut ApplyRun<'_>,
+    ctx: ApplyPayload<'_>,
+    partition_index: usize,
+    p_info: &dynobox_payload::payload::PayloadPartitionInfo,
+    events: &mut S,
+) -> anyhow::Result<()>
+where
+    S: EventSink + ?Sized,
+{
+    let ApplyPayload {
+        payload,
+        metadata,
+        manifest,
+        working_dir,
+    } = ctx;
+    let input = run.input;
+
+    validate_partition_digest_metadata(
+        p_info.old_size,
+        &p_info.old_hash,
+        &format!("old partition `{}`", p_info.name),
+    )?;
+    validate_partition_digest_metadata(
+        p_info.new_size,
+        &p_info.new_hash,
+        &format!("new partition `{}`", p_info.name),
+    )?;
+
+    let split_fragments = find_split_source_fragments(&run.catalog, &p_info.name);
+    if apply_split_partition(run, ctx, partition_index, p_info, &split_fragments, events)? {
+        return Ok(());
+    }
+
+    let (filename, out_path, src_path) = resolve_apply_source(run, p_info, events)?;
+
+    if !src_path.exists() && p_info.old_size > 0 {
+        anyhow::bail!("Source image for {} ({}) not found.", p_info.name, filename);
+    }
+
+    let temp_new = working_dir.join(format!("{}_new.img", p_info.name));
+    let ops_started = std::time::Instant::now();
+    apply_payload_with_event_progress(
+        events,
+        StageKind::Apply,
+        &p_info.name,
+        payload,
+        metadata,
+        manifest,
+        &src_path,
+        &temp_new,
+        metadata.block_size,
+    )?;
+    run.ops_seconds += ops_started.elapsed().as_secs_f64();
+    let digest_started = std::time::Instant::now();
+    verify_applied_partition_digests_with_event_progress(
+        events,
+        partition_index + 1,
+        metadata.partitions.len(),
+        &p_info.name,
+        PartitionDigestSpec {
+            path: &temp_new,
+            size: p_info.new_size,
+            hash: &p_info.new_hash,
+            label: &format!("new partition `{}`", p_info.name),
+            size_policy: PartitionSizePolicy::Exact,
+        },
+        PartitionDigestSpec {
+            path: &src_path,
+            size: p_info.old_size,
+            hash: &p_info.old_hash,
+            label: &format!("old partition `{}`", p_info.name),
+            size_policy: PartitionSizePolicy::AllowSourceContainer,
+        },
+    )?;
+    run.digest_seconds += digest_started.elapsed().as_secs_f64();
+    move_file_across_drives(&temp_new, &out_path)?;
+    trim_trailing_zero_padding(&out_path, input.join(&filename).as_path())?;
+    Ok(())
+}
+
+/// Apply a partition that has a split (chunked) source layout. Returns
+/// `true` when the partition was handled here.
+fn apply_split_partition<S>(
+    run: &mut ApplyRun<'_>,
+    ctx: ApplyPayload<'_>,
+    partition_index: usize,
+    p_info: &dynobox_payload::payload::PayloadPartitionInfo,
+    split_fragments: &[SplitFragment],
+    events: &mut S,
+) -> anyhow::Result<bool>
+where
+    S: EventSink + ?Sized,
+{
+    let ApplyPayload {
+        payload,
+        metadata,
+        manifest,
+        working_dir,
+    } = ctx;
+    let input = run.input;
+    let out_dir = run.out_dir;
+
+    // Split layouts are honored even when the payload carries no source
+    // image. Full OTAs omit `old_partition_info` (`old_size == 0`) and
+    // emit only REPLACE operations, so the patcher never opens a source
+    // file; the fragment re-split is still required, because writing the
+    // dense post-OTA image over `name_1.img` (the previous fallback)
+    // leaves the flashing XML pointing at a 24 KB slice of a 512 MB
+    // file while `name_2..N.img` keep the pre-OTA bytes.
+    if !split_fragments.is_empty() {
+        let all_present = split_fragments
+            .iter()
+            .all(|f| input.join(&f.filename).exists() || out_dir.join(&f.filename).exists());
+        if all_present {
+            let recon_src = working_dir.join(format!("{}_split_src.img", p_info.name));
+            if p_info.old_size > 0 {
+                message(
+                    events,
+                    MessageLevel::Info,
+                    format!(
+                        "apply {}: reconstructing {} fragments (split source)",
+                        p_info.name,
+                        split_fragments.len()
+                    ),
+                );
+                let src_base = if split_fragments
+                    .iter()
+                    .all(|f| out_dir.join(&f.filename).exists())
+                {
+                    out_dir
+                } else {
+                    input
+                };
+                reconstruct_split_source(split_fragments, src_base, p_info.old_size, &recon_src)?;
+            } else {
+                message(
+                    events,
+                    MessageLevel::Info,
+                    format!(
+                        "apply {}: re-splitting into {} fragments (payload carries no source image)",
+                        p_info.name,
+                        split_fragments.len()
+                    ),
+                );
             }
-
-            let candidate_filenames = resolve_partition_source_candidates(&catalog, &p_info.name);
-            let mut filename = find_existing_filename_in_dir(out_dir, &candidate_filenames)
-                .or_else(|| find_existing_filename_in_dir(input, &candidate_filenames))
-                .unwrap_or_else(|| {
-                    candidate_filenames
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| format!("{}.img", p_info.name))
-                });
-            let mut out_path = out_dir.join(&filename);
-            let mut src_path = out_dir.join(&filename);
-            let cached_dynamic_path = super_layout.as_ref().and_then(|layout| {
-                layout
-                    .find_partition(&p_info.name)
-                    .map(|_| auto_unpack_dir.join(format!("{}.img", p_info.name)))
-            });
-
-            if !src_path.exists() && force_unpack {
-                if let Some(cached_path) = &cached_dynamic_path {
-                    if cached_path.exists() {
-                        filename = format!("{}.img", p_info.name);
-                        out_path = out_dir.join(&filename);
-                        src_path = cached_path.clone();
-                    }
-                }
-            }
-            if !src_path.exists() {
-                src_path = input.join(&filename);
-            }
-
-            // The lazy auto-unpack exists only to provide a source image for
-            // payload ops that read the old partition. A full OTA carries no
-            // source extents (`old_size == 0`) and patches every extent with
-            // REPLACE ops, so extracting the partition from super would copy
-            // the whole old image and never read it. Keep the extraction for
-            // incremental payloads / real source reads.
-            if !src_path.exists() && p_info.old_size > 0 {
-                if let Some(layout) = &super_layout {
-                    if layout.find_partition(&p_info.name).is_some() {
-                        let cached_path = cached_dynamic_path.unwrap();
-                        if !auto_unpack_announced {
-                            events.emit(ProgressEvent::StageStarted {
-                                stage: StageKind::AutoUnpack,
-                            });
-                            auto_unpack_stage_open = true;
-                            message(
-                                events,
-                                MessageLevel::Info,
-                                format!("auto_unpack: extracting to {}", auto_unpack_dir.display()),
-                            );
-                            auto_unpack_announced = true;
-                        }
-                        if !cached_path.exists() {
-                            // Single-partition auto-unpack: total_partitions = 1.
-                            // The helper emits its own ItemStarted with the
-                            // real partition name, so we no longer need the
-                            // pre-emitted placeholder.
-                            let unpack_started = std::time::Instant::now();
-                            let extracted = extract_partition_images_with_progress_events(
-                                events,
-                                StageKind::AutoUnpack,
-                                layout,
-                                &auto_unpack_dir,
-                                Some(std::slice::from_ref(&p_info.name)),
-                                1,
-                            )?;
-                            unpack_seconds += unpack_started.elapsed().as_secs_f64();
-                            if let Some(path) = extracted.get(&p_info.name) {
-                                filename = format!("{}.img", p_info.name);
-                                out_path = out_dir.join(&filename);
-                                src_path = path.clone();
-                            }
-                        } else {
-                            filename = format!("{}.img", p_info.name);
-                            out_path = out_dir.join(&filename);
-                            src_path = cached_path;
-                        }
-                    }
-                }
-            }
-
-            if !src_path.exists() && p_info.old_size > 0 {
-                anyhow::bail!("Source image for {} ({}) not found.", p_info.name, filename);
-            }
-
             let temp_new = working_dir.join(format!("{}_new.img", p_info.name));
-            let ops_started = std::time::Instant::now();
             apply_payload_with_event_progress(
                 events,
                 StageKind::Apply,
                 &p_info.name,
-                &payload,
-                &metadata,
-                &manifest,
-                &src_path,
+                payload,
+                metadata,
+                manifest,
+                &recon_src,
                 &temp_new,
                 metadata.block_size,
             )?;
-            ops_seconds += ops_started.elapsed().as_secs_f64();
-            let digest_started = std::time::Instant::now();
             verify_applied_partition_digests_with_event_progress(
                 events,
                 partition_index + 1,
@@ -1785,56 +1811,167 @@ where
                     path: &temp_new,
                     size: p_info.new_size,
                     hash: &p_info.new_hash,
-                    label: &format!("new partition `{}`", p_info.name),
+                    label: &format!("new partition `{}` (split reconstruction)", p_info.name),
                     size_policy: PartitionSizePolicy::Exact,
                 },
                 PartitionDigestSpec {
-                    path: &src_path,
+                    path: &recon_src,
                     size: p_info.old_size,
                     hash: &p_info.old_hash,
-                    label: &format!("old partition `{}`", p_info.name),
+                    label: &format!("old partition `{}` (split source)", p_info.name),
                     size_policy: PartitionSizePolicy::AllowSourceContainer,
                 },
             )?;
-            digest_seconds += digest_started.elapsed().as_secs_f64();
-            move_file_across_drives(&temp_new, &out_path)?;
-            trim_trailing_zero_padding(&out_path, input.join(&filename).as_path())?;
+            let sector_size = split_fragments[0].sector_size;
+            let fragments = if split_layout_covers_image(&temp_new, split_fragments, sector_size)? {
+                split_fragments.to_vec()
+            } else {
+                let retiled = retiled_fragments(split_fragments, p_info.new_size);
+                message(
+                    events,
+                    MessageLevel::Info,
+                    format!(
+                        "apply {}: vendor chunk layout no longer covers the image; retiling {} chunks across the whole {:.1} MiB partition",
+                        p_info.name,
+                        retiled.len(),
+                        p_info.new_size as f64 / (1024.0 * 1024.0)
+                    ),
+                );
+                let rewritten =
+                    rewrite_split_layout_xmls(input, out_dir, split_fragments, &retiled)?;
+                if !rewritten.is_empty() {
+                    message(
+                        events,
+                        MessageLevel::Info,
+                        format!(
+                            "apply {}: rewrote {} flashing XML(s) for the new chunk layout",
+                            p_info.name,
+                            rewritten.len()
+                        ),
+                    );
+                }
+                retiled
+            };
+            split_new_image_to_fragments(&temp_new, &fragments, out_dir)?;
+            if let Some(rebuilt) = regenerate_whole_partition_image(
+                &temp_new,
+                &fragments,
+                &p_info.name,
+                p_info.new_size,
+                input,
+                out_dir,
+            )? {
+                message(
+                    events,
+                    MessageLevel::Info,
+                    format!("apply {}: rebuilt {}", p_info.name, rebuilt),
+                );
+            }
+            let _ = std::fs::remove_file(&recon_src);
+            let _ = std::fs::remove_file(&temp_new);
+            return Ok(true);
         }
     }
+    Ok(false)
+}
 
-    let elapsed = apply_started.elapsed().as_secs_f64();
-    let throughput = if elapsed > 0.0 {
-        written_bytes as f64 / elapsed / (1024.0 * 1024.0)
-    } else {
-        0.0
-    };
-    message(
-        events,
-        MessageLevel::Info,
-        format!(
-            "apply: payload data {:.1} GiB, wrote {:.1} GiB in {:.1}s ({:.0} MiB/s; ops {:.1}s, digest {:.1}s, unpack {:.1}s)",
-            gibibytes(payload_bytes),
-            gibibytes(written_bytes),
-            elapsed,
-            throughput,
-            ops_seconds,
-            digest_seconds,
-            unpack_seconds
-        ),
-    );
+/// Resolve the whole-partition source image for `p_info`, unpacking it from
+/// super on demand. Returns `(filename, out_path, src_path)`.
+fn resolve_apply_source<S>(
+    run: &mut ApplyRun<'_>,
+    p_info: &dynobox_payload::payload::PayloadPartitionInfo,
+    events: &mut S,
+) -> anyhow::Result<(String, PathBuf, PathBuf)>
+where
+    S: EventSink + ?Sized,
+{
+    let input = run.input;
+    let out_dir = run.out_dir;
+    let force_unpack = run.force_unpack;
+    let auto_unpack_dir = &run.auto_unpack_dir;
+    let super_layout = &run.super_layout;
 
-    if auto_unpack_stage_open {
-        events.emit(ProgressEvent::StageCompleted {
-            stage: StageKind::AutoUnpack,
+    let candidate_filenames = resolve_partition_source_candidates(&run.catalog, &p_info.name);
+    let mut filename = find_existing_filename_in_dir(out_dir, &candidate_filenames)
+        .or_else(|| find_existing_filename_in_dir(input, &candidate_filenames))
+        .unwrap_or_else(|| {
+            candidate_filenames
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("{}.img", p_info.name))
         });
+    let mut out_path = out_dir.join(&filename);
+    let mut src_path = out_dir.join(&filename);
+    let cached_dynamic_path = super_layout.as_ref().and_then(|layout| {
+        layout
+            .find_partition(&p_info.name)
+            .map(|_| auto_unpack_dir.join(format!("{}.img", p_info.name)))
+    });
+
+    if !src_path.exists() && force_unpack {
+        if let Some(cached_path) = &cached_dynamic_path {
+            if cached_path.exists() {
+                filename = format!("{}.img", p_info.name);
+                out_path = out_dir.join(&filename);
+                src_path = cached_path.clone();
+            }
+        }
+    }
+    if !src_path.exists() {
+        src_path = input.join(&filename);
     }
 
-    copy_rawprogram_xml_files(input, out_dir)?;
-
-    events.emit(ProgressEvent::StageCompleted {
-        stage: StageKind::Apply,
-    });
-    Ok(())
+    // The lazy auto-unpack exists only to provide a source image for
+    // payload ops that read the old partition. A full OTA carries no
+    // source extents (`old_size == 0`) and patches every extent with
+    // REPLACE ops, so extracting the partition from super would copy
+    // the whole old image and never read it. Keep the extraction for
+    // incremental payloads / real source reads.
+    if !src_path.exists() && p_info.old_size > 0 {
+        if let Some(layout) = super_layout {
+            if layout.find_partition(&p_info.name).is_some() {
+                let cached_path = cached_dynamic_path.unwrap();
+                if !run.auto_unpack_announced {
+                    events.emit(ProgressEvent::StageStarted {
+                        stage: StageKind::AutoUnpack,
+                    });
+                    run.auto_unpack_stage_open = true;
+                    message(
+                        events,
+                        MessageLevel::Info,
+                        format!("auto_unpack: extracting to {}", auto_unpack_dir.display()),
+                    );
+                    run.auto_unpack_announced = true;
+                }
+                if !cached_path.exists() {
+                    // Single-partition auto-unpack: total_partitions = 1.
+                    // The helper emits its own ItemStarted with the
+                    // real partition name, so we no longer need the
+                    // pre-emitted placeholder.
+                    let unpack_started = std::time::Instant::now();
+                    let extracted = extract_partition_images_with_progress_events(
+                        events,
+                        StageKind::AutoUnpack,
+                        layout,
+                        auto_unpack_dir,
+                        Some(std::slice::from_ref(&p_info.name)),
+                        1,
+                    )?;
+                    run.unpack_seconds += unpack_started.elapsed().as_secs_f64();
+                    if let Some(path) = extracted.get(&p_info.name) {
+                        filename = format!("{}.img", p_info.name);
+                        out_path = out_dir.join(&filename);
+                        src_path = path.clone();
+                    }
+                } else {
+                    filename = format!("{}.img", p_info.name);
+                    out_path = out_dir.join(&filename);
+                    src_path = cached_path;
+                }
+            }
+        }
+    }
+    Ok((filename, out_path, src_path))
 }
 
 fn copy_rawprogram_xml_files(src_dir: &Path, dst_dir: &Path) -> anyhow::Result<()> {
