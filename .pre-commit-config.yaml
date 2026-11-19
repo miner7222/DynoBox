@@ -8,6 +8,7 @@ repos:
       - id: check-toml
       - id: check-yaml
       - id: check-merge-conflict
+      - id: detect-private-key
 
   - repo: local
     hooks:
@@ -20,7 +21,7 @@ repos:
 
       - id: cargo-clippy
         name: cargo clippy -D warnings
-        entry: cargo clippy --workspace --all-targets -- -D warnings
+        entry: cargo clippy --workspace --all-targets --locked -- -D warnings
         language: system
         types: [rust]
         pass_filenames: false
@@ -28,7 +29,7 @@ repos:
 
       - id: cargo-test
         name: cargo test --workspace
-        entry: cargo test --workspace --quiet
+        entry: cargo test --workspace --locked --quiet
         language: system
         types: [rust]
         pass_filenames: false

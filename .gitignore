@@ -21,3 +21,10 @@ Thumbs.db
 
 # Native spoof preload build output (run spoof/native/build.sh or build.ps1).
 /spoof/libspoof.so
+
+# Private keys and signing material never belong in the repo.
+*.pem
+*.key
+*.pk8
+*.p12
+*.pfx
