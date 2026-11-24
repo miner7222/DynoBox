@@ -741,6 +741,46 @@ from = "71 10 ${is_embedded_visible:u16} 05 00 0a 01"
 to = "6e 10 ${get_sim_slot_index:u16} 05 00 0a 01"
 expected = 1
 
+# The same built-in data SIM (logical slot 1) is also a candidate for the
+# AOSP default-subscription selection. MultiSimSettingController builds
+# mPrimarySubList from the active subscriptions and then hands its first entry
+# to setDefaultDataSubId/setDefaultVoiceSubId/setDefaultSmsSubId. Booting
+# without a physical SIM leaves slot 1 as the only active subscription, so it
+# becomes the default data sub (multi_sim_data_call=1); a SIM inserted in slot
+# 0 later does not move the default back every time and data keeps going to the
+# dead built-in SIM. Keep only slot 0 in that list by turning the lambda's
+# "!isOpportunistic()" predicate into "!getSimSlotIndex()": slot 0 (physical)
+# stays, slot 1 and remote/inactive entries (-1/-2) drop out. With no physical
+# SIM the list is empty, updateDefaultValue() writes -1, and an already-stale
+# slot-1 default is cleared. This is the selection gate only; the per-app
+# filters above still hide the built-in SIM from the UI.
+[[op]]
+kind = "method_code_patch"
+partition = "system"
+file = "system/framework/telephony-common.jar"
+class = "Lcom/android/internal/telephony/MultiSimSettingController;"
+method = "$r8$lambda$4UrN2ZMe4T1KPCzRacrWAwrB38Q"
+proto = "(Landroid/telephony/SubscriptionInfo;)Z"
+
+[[op.symbol]]
+name = "is_opportunistic"
+kind = "method"
+class = "Landroid/telephony/SubscriptionInfo;"
+method = "isOpportunistic"
+proto = "()Z"
+
+[[op.symbol]]
+name = "get_sim_slot_index"
+kind = "method"
+class = "Landroid/telephony/SubscriptionInfo;"
+method = "getSimSlotIndex"
+proto = "()I"
+
+[[op.replacement]]
+from = "6e 10 ${is_opportunistic:u16} 00 00 0a 00"
+to = "6e 10 ${get_sim_slot_index:u16} 00 00 0a 00"
+expected = 1
+
 # Call Settings keeps its own "Mark unknown number" switch (pref_mark_number),
 # shown unconditionally by both the regular and compat fragments. Its checked
 # state reads OperatorFunctionUtil.isEnableMarkNumber (setting

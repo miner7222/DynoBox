@@ -994,7 +994,7 @@ fn patches_dir() -> std::path::PathBuf {
 fn bundled_dbp_files_inventory() {
     let dc = load_dbp(&patches_dir().join("debloat-common.dbp")).expect("debloat-common.dbp");
     assert_eq!(dc.name, "debloat-common");
-    assert_eq!(dc.ops.len(), 99);
+    assert_eq!(dc.ops.len(), 100);
     let uc = load_dbp(&patches_dir().join("unlock-common.dbp")).expect("unlock-common.dbp");
     assert_eq!(uc.name, "unlock-common");
     assert_eq!(uc.ops.len(), 87);
@@ -1254,6 +1254,63 @@ fn bundled_debloat_skips_builtin_sim_page() {
             assert!(!*value, "supportLight must be forced off");
         }
         _ => panic!("wrong variant"),
+    }
+}
+
+/// AOSP's `MultiSimSettingController.updatePrimarySubListAndGetChangeType`
+/// keeps every non-opportunistic subscription in `mPrimarySubList` and then
+/// hands its first entry to `setDefaultDataSubId`/`setDefaultVoiceSubId`/
+/// `setDefaultSmsSubId`. The built-in data SIM is logical slot 1, so a boot
+/// without a physical SIM makes it the default data subscription and data
+/// keeps going to the dead SIM after a card is inserted in slot 0. Retarget
+/// the list's first filter from `!isOpportunistic()` to `!getSimSlotIndex()`
+/// so only slot 0 (the physical SIM) can ever be auto-selected; an empty list
+/// makes `updateDefaultValue` write `-1`, which also clears a stale slot-1
+/// default. The move-result is kept in the replacement because the invoke's
+/// result is consumed.
+#[test]
+fn bundled_debloat_blocks_builtin_sim_as_default_data() {
+    let dc = load_dbp(&patches_dir().join("debloat-common.dbp")).expect("debloat-common.dbp");
+    let op = dc
+        .ops
+        .iter()
+        .find(|op| {
+            matches!(
+                op,
+                DbpOp::MethodCodePatch { file, .. }
+                    if file == "system/framework/telephony-common.jar"
+            )
+        })
+        .expect("telephony default-data gate op");
+
+    match op {
+        DbpOp::MethodCodePatch {
+            partition,
+            class,
+            method,
+            proto,
+            replacements,
+            ..
+        } => {
+            assert_eq!(partition, "system");
+            assert_eq!(
+                class,
+                "Lcom/android/internal/telephony/MultiSimSettingController;"
+            );
+            assert_eq!(method, "$r8$lambda$4UrN2ZMe4T1KPCzRacrWAwrB38Q");
+            assert_eq!(proto, "(Landroid/telephony/SubscriptionInfo;)Z");
+            assert_eq!(replacements.len(), 1);
+            assert_eq!(
+                replacements[0].from,
+                "6e 10 ${is_opportunistic:u16} 00 00 0a 00"
+            );
+            assert_eq!(
+                replacements[0].to,
+                "6e 10 ${get_sim_slot_index:u16} 00 00 0a 00"
+            );
+            assert_eq!(replacements[0].expected, 1);
+        }
+        other => panic!("unexpected default-data op: {other:?}"),
     }
 }
 
