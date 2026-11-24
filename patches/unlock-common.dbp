@@ -396,6 +396,54 @@ target_method = "isHeadSetConnect$2"
 proto = "()Z"
 value = true
 
+# Once the switch works on the speaker, the headset-only guard inside
+# recordDolbySwitchStatusWidthHeadSet leaves a stale record=1 behind when the
+# user turns Dolby off from the QS tile without a headset: the next wired/BT
+# connect restores record and switches Dolby back on. Drop the guard so every
+# tile toggle records what the user just chose; with the patched one-state
+# model record and dlb_dap_state stay in sync, so the connect restore and the
+# handleSetListening sync become no-ops instead of reviving a stale ON.
+[[op]]
+kind = "invoke_const_bool"
+partition = "system_ext"
+file = "priv-app/ZuiSystemUI/ZuiSystemUI.apk"
+scan_class = "Lcom/android/systemui/qs/tiles/QDolbyAtmosTile;"
+scan_method = "recordDolbySwitchStatusWidthHeadSet"
+target_class = "Lcom/android/systemui/qs/tiles/QDolbyAtmosTile;"
+target_method = "isHeadSetConnect$2"
+proto = "()Z"
+value = true
+
+# Game mode has its own effect-level enable: both game-sound helpers call
+# DolbyAudioEffect.setDsOn(true) when they apply the game profile and the effect
+# is off, so starting a game silently enables Dolby while Settings still shows
+# it off (dlb_dap_state is untouched). Answer getDsOn() true so setDolbyMode
+# only applies the profile and never forces the effect on; a user-enabled Dolby
+# keeps taking the same setProfile path. ZuiGameHelper is the ROW task; the
+# PRC path goes through com.zui.cores (ZuiCoreService) API 1011 and needs its
+# own copy of the same class.
+[[op]]
+kind = "invoke_const_bool"
+partition = "system"
+file = "system/priv-app/ZuiGameHelper/ZuiGameHelper.apk"
+scan_class = "Lcom/zui/game/service/util/dolby/DolbyHelper;"
+scan_method = "setDolbyMode"
+target_class = "Lcom/dolby/dax/DolbyAudioEffect;"
+target_method = "getDsOn"
+proto = "()Z"
+value = true
+
+[[op]]
+kind = "invoke_const_bool"
+partition = "system"
+file = "system/priv-app/ZuiCoreService/ZuiCoreService.apk"
+scan_class = "Lcom/zui/cores/utils/DolbyHelper;"
+scan_method = "setDolbyMode"
+target_class = "Lcom/dolby/dax/DolbyAudioEffect;"
+target_method = "getDsOn"
+proto = "()Z"
+value = true
+
 [[op]]
 kind = "text_replace"
 partition = "system"
@@ -862,6 +910,33 @@ proto = "(Landroid/content/ContentResolver;Ljava/lang/String;I)Z"
 [[op.replacement]]
 from = "0c 00 71 30 ${put_int:u16} 40 03"
 to = "0c 00 00 00 00 00 00 00"
+expected = 1
+
+# A17 also moved the Bluetooth write out of AudioHandler.handleMessage: the
+# ZuiAudioWhitelist block now lives in AudioService.handleBluetoothActiveDeviceChanged
+# and forces dlb_dap_state=1 whenever the active device becomes null (BT
+# disconnect), so removing a headset silently re-enables Dolby after the user
+# turned it off. The connect branch restores the recorded headset choice and
+# stays. Nop only the null-device putInt {v7, v0, v3}; the other branch passes
+# v8 (the recorded value) and is not matched.
+[[op]]
+kind = "method_code_patch"
+partition = "system"
+file = "system/framework/services.jar"
+class = "Lcom/android/server/audio/AudioService;"
+method = "handleBluetoothActiveDeviceChanged"
+proto = "(Landroid/bluetooth/BluetoothDevice;Landroid/bluetooth/BluetoothDevice;Landroid/media/BluetoothProfileConnectionInfo;)V"
+
+[[op.symbol]]
+name = "put_int"
+kind = "method"
+class = "Landroid/provider/Settings$Global;"
+method = "putInt"
+proto = "(Landroid/content/ContentResolver;Ljava/lang/String;I)Z"
+
+[[op.replacement]]
+from = "71 30 ${put_int:u16} 07 03"
+to = "00 00 00 00 00 00"
 expected = 1
 
 # The "voice_interaction_service" literal outgrew the 16-bit string pool on

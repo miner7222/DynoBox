@@ -997,7 +997,7 @@ fn bundled_dbp_files_inventory() {
     assert_eq!(dc.ops.len(), 99);
     let uc = load_dbp(&patches_dir().join("unlock-common.dbp")).expect("unlock-common.dbp");
     assert_eq!(uc.name, "unlock-common");
-    assert_eq!(uc.ops.len(), 83);
+    assert_eq!(uc.ops.len(), 87);
     let fc = load_dbp(&patches_dir().join("fix-common.dbp")).expect("fix-common.dbp");
     assert_eq!(fc.name, "fix-common");
     assert_eq!(fc.ops.len(), 40);
@@ -1254,6 +1254,74 @@ fn bundled_debloat_skips_builtin_sim_page() {
             assert!(!*value, "supportLight must be forced off");
         }
         _ => panic!("wrong variant"),
+    }
+}
+
+/// A17 moved the Bluetooth disconnect write out of `AudioHandler.handleMessage`
+/// into `AudioService.handleBluetoothActiveDeviceChanged`, where a null active
+/// device still forces `dlb_dap_state=1` and silently re-enables Dolby. The op
+/// must nop exactly that `putInt` ({v7, v0, v3}); the connect branch passes the
+/// recorded headset value in v8 and must stay.
+#[test]
+fn bundled_unlock_stops_bluetooth_dolby_re_enable() {
+    let uc = load_dbp(&patches_dir().join("unlock-common.dbp")).expect("unlock-common.dbp");
+    let op = uc
+        .ops
+        .iter()
+        .find(|op| {
+            matches!(
+                op,
+                DbpOp::MethodCodePatch { method, .. }
+                    if method == "handleBluetoothActiveDeviceChanged"
+            )
+        })
+        .expect("Bluetooth Dolby op");
+
+    match op {
+        DbpOp::MethodCodePatch {
+            partition,
+            file,
+            class,
+            proto,
+            replacements,
+            ..
+        } => {
+            assert_eq!(partition, "system");
+            assert_eq!(file, "system/framework/services.jar");
+            assert_eq!(class, "Lcom/android/server/audio/AudioService;");
+            assert_eq!(
+                proto,
+                "(Landroid/bluetooth/BluetoothDevice;Landroid/bluetooth/BluetoothDevice;Landroid/media/BluetoothProfileConnectionInfo;)V"
+            );
+            assert_eq!(replacements.len(), 1);
+            assert_eq!(replacements[0].from, "71 30 ${put_int:u16} 07 03");
+            assert_eq!(replacements[0].to, "00 00 00 00 00 00");
+            assert_eq!(replacements[0].expected, 1);
+        }
+        other => panic!("unexpected Bluetooth Dolby op: {other:?}"),
+    }
+
+    let record = uc
+        .ops
+        .iter()
+        .find(|op| {
+            matches!(
+                op,
+                DbpOp::InvokeConstBool { scan_method, .. }
+                    if scan_method.as_deref() == Some("recordDolbySwitchStatusWidthHeadSet")
+            )
+        })
+        .expect("Dolby record op");
+    match record {
+        DbpOp::InvokeConstBool {
+            target_method,
+            value,
+            ..
+        } => {
+            assert_eq!(target_method, "isHeadSetConnect$2");
+            assert!(*value, "the tile must record the choice on the speaker");
+        }
+        other => panic!("unexpected Dolby record op: {other:?}"),
     }
 }
 
