@@ -1070,7 +1070,7 @@ fn bundled_dbp_files_inventory() {
     assert_eq!(uc.ops.len(), 89);
     let fc = load_dbp(&patches_dir().join("fix-common.dbp")).expect("fix-common.dbp");
     assert_eq!(fc.name, "fix-common");
-    assert_eq!(fc.ops.len(), 44);
+    assert_eq!(fc.ops.len(), 46);
     let wj = load_dbp(&patches_dir().join("debloat-wuji.dbp")).expect("debloat-wuji.dbp");
     assert_eq!(wj.name, "debloat-wuji");
     assert_eq!(wj.ops.len(), 5);
@@ -1555,6 +1555,25 @@ fn bundled_debloat_hides_night_power_save_row() {
         }
         other => panic!("unexpected night power save row op: {other:?}"),
     }
+}
+
+/// Game Assistant's property literal is renamed in both audio binaries.
+#[test]
+fn bundled_fix_keeps_game_audio_fast() {
+    let fc = load_dbp(&patches_dir().join("fix-common.dbp")).expect("fix-common.dbp");
+    let mut renamed = 0;
+    for op in &fc.ops {
+        if let DbpOp::TextReplace { file, from, to, .. } = op
+            && from == "sys.audio.game_name"
+        {
+            assert_eq!(to, "sys.audio.game_namE");
+            assert!(
+                file.ends_with("libaudiopolicymanagerdefault.so") || file.ends_with("audioserver")
+            );
+            renamed += 1;
+        }
+    }
+    assert_eq!(renamed, 2);
 }
 
 /// The newer build leaves `vendor.media.system.build_codename` empty, so the canoe guard in

@@ -1848,3 +1848,22 @@ file = "system/framework/services.jar"
 class = "Lcom/zui/server/power/ZuiNightPowerSave;"
 method = "doMoreRestrictions"
 proto = "()V"
+
+# Game Assistant publishes sys.audio.game_name; both the audio policy and
+# AudioFlinger compare that property before downgrading game tracks. Renaming
+# the property literal in the binaries makes the branch unreachable, so RAW /
+# MMAP / FAST survive while the assistant's own performance mode is untouched.
+# The same approach is used by the linked patch pack.
+[[op]]
+kind = "text_replace"
+partition = "system"
+file = "system/lib64/libaudiopolicymanagerdefault.so"
+from = "sys.audio.game_name"
+to = "sys.audio.game_namE"
+
+[[op]]
+kind = "text_replace"
+partition = "system"
+file = "system/bin/audioserver"
+from = "sys.audio.game_name"
+to = "sys.audio.game_namE"
