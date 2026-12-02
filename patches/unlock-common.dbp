@@ -512,6 +512,61 @@ target_class = "Lcom/lenovo/common/utils/LenovoUtils;"
 target_method = "isRowVersion"
 value = true
 
+# Long press power defaults to the assistant (5) from framework-res, so a
+# first boot without an assistant app leaves the key dead. When the setting
+# is unset, feed 1 (power menu) to the Settings.Global read instead; a choice
+# written by the Settings toggle still wins.
+[[op]]
+kind = "method_code_patch"
+partition = "system"
+file = "system/framework/services.jar"
+class = "Lcom/android/server/policy/PhoneWindowManager;"
+method = "updateSettings"
+proto = "()V"
+
+[[op.symbol]]
+name = "get_integer"
+kind = "method"
+class = "Landroid/content/res/Resources;"
+method = "getInteger"
+proto = "(I)I"
+
+[[op.replacement]]
+from = "14 08 e5 00 0e 01 6e 20 ${get_integer:u16} 87 00 0a 07"
+to = "14 08 e5 00 0e 01 6e 20 ${get_integer:u16} 87 00 12 17"
+expected = 1
+
+# The Settings row reads the same framework default through
+# PowerMenuSettingsUtils. Pin the value it falls back to as well, so the
+# switch and its summary agree with the power-menu behavior before the user
+# touches the toggle.
+[[op]]
+kind = "method_code_patch"
+partition = "system"
+file = "system/priv-app/ZuiSettings/ZuiSettings.apk"
+class = "Lcom/android/settings/gestures/PowerMenuSettingsUtils;"
+method = "isLongPressPowerForAssistantEnabled"
+proto = "(Landroid/content/Context;)Z"
+
+[[op.symbol]]
+name = "default_resource"
+kind = "field"
+class = "Lcom/android/settings/gestures/PowerMenuSettingsUtils;"
+field = "POWER_BUTTON_LONG_PRESS_DEFAULT_VALUE_RESOURCE"
+ty = "I"
+
+[[op.symbol]]
+name = "get_integer"
+kind = "method"
+class = "Landroid/content/res/Resources;"
+method = "getInteger"
+proto = "(I)I"
+
+[[op.replacement]]
+from = "60 01 ${default_resource:u16} 6e 20 ${get_integer:u16} 12 00 0a 02"
+to = "60 01 ${default_resource:u16} 6e 20 ${get_integer:u16} 12 00 12 12"
+expected = 1
+
 [[op]]
 kind = "method_code_patch"
 partition = "system"

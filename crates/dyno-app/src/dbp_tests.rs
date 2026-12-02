@@ -997,7 +997,7 @@ fn bundled_dbp_files_inventory() {
     assert_eq!(dc.ops.len(), 101);
     let uc = load_dbp(&patches_dir().join("unlock-common.dbp")).expect("unlock-common.dbp");
     assert_eq!(uc.name, "unlock-common");
-    assert_eq!(uc.ops.len(), 87);
+    assert_eq!(uc.ops.len(), 89);
     let fc = load_dbp(&patches_dir().join("fix-common.dbp")).expect("fix-common.dbp");
     assert_eq!(fc.name, "fix-common");
     assert_eq!(fc.ops.len(), 42);
@@ -1379,6 +1379,57 @@ fn bundled_unlock_stops_bluetooth_dolby_re_enable() {
             assert!(*value, "the tile must record the choice on the speaker");
         }
         other => panic!("unexpected Dolby record op: {other:?}"),
+    }
+}
+
+/// Long press power falls back to framework-res behavior 5 (assistant); on a
+/// profile with no assistant app the key does nothing. Both the system_server
+/// read and the Settings helper should fall back to 1 (power menu) only while
+/// the setting is unset, so an explicit choice still wins.
+#[test]
+fn bundled_unlock_defaults_long_press_power_to_menu() {
+    let uc = load_dbp(&patches_dir().join("unlock-common.dbp")).expect("unlock-common.dbp");
+
+    let pwm = uc
+        .ops
+        .iter()
+        .find(|op| {
+            matches!(
+                op,
+                DbpOp::MethodCodePatch { class, method, .. }
+                    if class == "Lcom/android/server/policy/PhoneWindowManager;"
+                        && method == "updateSettings"
+            )
+        })
+        .expect("PhoneWindowManager power default op");
+    match pwm {
+        DbpOp::MethodCodePatch { replacements, .. } => {
+            assert_eq!(replacements.len(), 1);
+            assert!(replacements[0].from.ends_with("0a 07"));
+            assert!(replacements[0].to.ends_with("12 17"));
+        }
+        other => panic!("unexpected power default op: {other:?}"),
+    }
+
+    let settings = uc
+        .ops
+        .iter()
+        .find(|op| {
+            matches!(
+                op,
+                DbpOp::MethodCodePatch { class, method, .. }
+                    if class == "Lcom/android/settings/gestures/PowerMenuSettingsUtils;"
+                        && method == "isLongPressPowerForAssistantEnabled"
+            )
+        })
+        .expect("PowerMenuSettingsUtils default op");
+    match settings {
+        DbpOp::MethodCodePatch { replacements, .. } => {
+            assert_eq!(replacements.len(), 1);
+            assert!(replacements[0].from.ends_with("0a 02"));
+            assert!(replacements[0].to.ends_with("12 12"));
+        }
+        other => panic!("unexpected Settings power default op: {other:?}"),
     }
 }
 
