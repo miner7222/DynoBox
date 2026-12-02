@@ -3856,14 +3856,13 @@ fn collect_axml_works(
                     for margin in ["layout_marginTop", "layout_marginBottom", "layout_margin"] {
                         match axml_attr(&el.attrs, margin) {
                             None => {}
-                            Some(m) => {
-                                if !axml_zero_dim(m, &mut node_edits) {
-                                    // Unexpected margin shape: skip the node.
-                                    node_edits.clear();
-                                    sized = false;
-                                    break;
-                                }
+                            Some(m) if !axml_zero_dim(m, &mut node_edits) => {
+                                // Unexpected margin shape: skip the node.
+                                node_edits.clear();
+                                sized = false;
+                                break;
                             }
+                            Some(_) => {}
                         }
                     }
                     if sized {

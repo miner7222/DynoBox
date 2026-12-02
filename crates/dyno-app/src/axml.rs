@@ -178,10 +178,8 @@ pub(crate) fn parse_axml_elements(bytes: &[u8]) -> Result<Vec<AxmlElement>> {
             continue;
         }
         match ty {
-            AXML_CHUNK_STRING_POOL => {
-                if pool.is_none() {
-                    pool = Some(axml_parse_pool(bytes, cursor)?);
-                }
+            AXML_CHUNK_STRING_POOL if pool.is_none() => {
+                pool = Some(axml_parse_pool(bytes, cursor)?);
             }
             AXML_CHUNK_START_ELEMENT => {
                 let pool = pool

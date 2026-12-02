@@ -578,7 +578,7 @@ impl HuffmanTable {
         if rcodes.len() != lens.len() {
             rcodes.resize(lens.len(), 0);
         }
-        self.codeindexpairs.sort_by(|a, b| a.index.cmp(&b.index));
+        self.codeindexpairs.sort_by_key(|pair| pair.index);
         let mut pair_index = 0usize;
         for index in 0..rcodes.len() {
             if pair_index < self.codeindexpairs.len()

@@ -1303,11 +1303,7 @@ where
                 item: name.to_string(),
             });
         }
-        let pct = if total == 0 {
-            100
-        } else {
-            ((done * 100) / total) as i32
-        };
+        let pct = (done * 100).checked_div(total).unwrap_or(100) as i32;
         let final_tick = total > 0 && done == total;
         if pct == last_emitted_pct && !final_tick {
             return;
@@ -1355,11 +1351,7 @@ where
     let mut last_emitted_pct: i32 = -1;
     let mut last_emitted_done: u64 = u64::MAX;
     let mut callback = |done: u64, total: u64| {
-        let pct = if total == 0 {
-            100
-        } else {
-            ((done * 100) / total) as i32
-        };
+        let pct = (done * 100).checked_div(total).unwrap_or(100) as i32;
         let final_tick = total > 0 && done == total;
         if pct == last_emitted_pct && !final_tick && last_emitted_done != u64::MAX {
             return;
@@ -5830,11 +5822,10 @@ where
                 item: item.clone(),
             });
         }
-        let pct = if progress_total == 0 {
-            100
-        } else {
-            done.saturating_mul(100) / progress_total
-        };
+        let pct = done
+            .saturating_mul(100)
+            .checked_div(progress_total)
+            .unwrap_or(100);
         let final_tick = progress_total > 0 && done == progress_total;
         if last_emitted_pct == Some(pct) && !final_tick {
             return;

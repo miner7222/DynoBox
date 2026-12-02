@@ -155,54 +155,52 @@ impl XmlCatalog {
 
         loop {
             match reader.read_event_into(&mut buf) {
-                Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
-                    if e.name().as_ref() == b"program" {
-                        let mut label = String::new();
-                        let mut filename = String::new();
-                        let mut lun = None;
-                        let mut start_sector = None;
-                        let mut num_sectors = None;
-                        let mut size_in_kb = None;
-                        let mut sector_size_bytes = None;
+                Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.name().as_ref() == b"program" => {
+                    let mut label = String::new();
+                    let mut filename = String::new();
+                    let mut lun = None;
+                    let mut start_sector = None;
+                    let mut num_sectors = None;
+                    let mut size_in_kb = None;
+                    let mut sector_size_bytes = None;
 
-                        // Do not flatten attribute errors: a malformed key/value
-                        // (unterminated quote, duplicate key with checks on, etc.)
-                        // must fail the parse with context rather than silently
-                        // dropping the bad attribute and continuing.
-                        for attr_result in e.attributes() {
-                            let attr = attr_result.map_err(|err| {
-                                DynoError::XmlParse(format!(
-                                    "Malformed attribute in <program> of {file_name} at position {}: {err}",
-                                    reader.buffer_position()
-                                ))
-                            })?;
-                            let key = attr.key.as_ref();
-                            let value = String::from_utf8_lossy(&attr.value).to_string();
+                    // Do not flatten attribute errors: a malformed key/value
+                    // (unterminated quote, duplicate key with checks on, etc.)
+                    // must fail the parse with context rather than silently
+                    // dropping the bad attribute and continuing.
+                    for attr_result in e.attributes() {
+                        let attr = attr_result.map_err(|err| {
+                            DynoError::XmlParse(format!(
+                                "Malformed attribute in <program> of {file_name} at position {}: {err}",
+                                reader.buffer_position()
+                            ))
+                        })?;
+                        let key = attr.key.as_ref();
+                        let value = String::from_utf8_lossy(&attr.value).to_string();
 
-                            match key {
-                                b"label" => label = value.trim().to_string(),
-                                b"filename" => filename = value.trim().to_string(),
-                                b"physical_partition_number" => lun = Some(value),
-                                b"start_sector" => start_sector = Some(value),
-                                b"num_partition_sectors" => num_sectors = Some(value),
-                                b"size_in_KB" => size_in_kb = Some(value),
-                                b"SECTOR_SIZE_IN_BYTES" => sector_size_bytes = Some(value),
-                                _ => {}
-                            }
+                        match key {
+                            b"label" => label = value.trim().to_string(),
+                            b"filename" => filename = value.trim().to_string(),
+                            b"physical_partition_number" => lun = Some(value),
+                            b"start_sector" => start_sector = Some(value),
+                            b"num_partition_sectors" => num_sectors = Some(value),
+                            b"size_in_KB" => size_in_kb = Some(value),
+                            b"SECTOR_SIZE_IN_BYTES" => sector_size_bytes = Some(value),
+                            _ => {}
                         }
+                    }
 
-                        if !label.is_empty() {
-                            records.push(PartitionRecord {
-                                label,
-                                filename,
-                                lun,
-                                start_sector,
-                                num_sectors,
-                                source_xml: file_name.clone(),
-                                size_in_kb,
-                                sector_size_bytes,
-                            });
-                        }
+                    if !label.is_empty() {
+                        records.push(PartitionRecord {
+                            label,
+                            filename,
+                            lun,
+                            start_sector,
+                            num_sectors,
+                            source_xml: file_name.clone(),
+                            size_in_kb,
+                            sector_size_bytes,
+                        });
                     }
                 }
                 Ok(Event::Eof) => break,
