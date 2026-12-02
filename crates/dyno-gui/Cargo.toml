@@ -10,12 +10,12 @@ description = "Minimal egui front-end for the DynoBox CLI"
 [dependencies]
 anyhow.workspace = true
 dynobox-cli.workspace = true
-eframe = { version = "0.34.3", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
 egui = "0.37.0"
 egui_extras = { version = "0.37.0", features = ["datepicker", "serde"] }
 # `egui_extras::DatePickerButton` switched from chrono to jiff in
 # 0.33+. Use the same crate directly for the SPL field state.
-jiff = { version = "1.0", default-features = false, features = ["std"] }
+jiff = { version = "0.2.46", default-features = false, features = ["std"] }
 rfd = "0.18"
 serde.workspace = true
 serde_json.workspace = true

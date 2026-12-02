@@ -1338,7 +1338,7 @@ impl DynoGui {
                     if ui.small_button("Remove").clicked() {
                         to_remove = Some(index);
                     }
-                    ui.dnd_drag_source(egui::Id::new(("ota-zip-handle", index)), index, |ui| {
+                    ui.dnd_drag_source(egui::Id::unique(("ota-zip-handle", index)), index, |ui| {
                         ui.label(egui::RichText::new("::").monospace().weak());
                     })
                     .response
