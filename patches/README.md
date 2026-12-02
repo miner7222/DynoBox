@@ -235,6 +235,21 @@ property-file edits where growing the ext4 file would be unnecessary risk.
 | `to`   | yes      | replacement text/bytes; same byte length as `from` |
 | `all`  | no       | replace every match instead of just the first (default `false`) |
 
+### `binary_replace`
+
+Replace an exact byte sequence inside a regular file (an ELF `.so`, a vendor
+blob) with another sequence of identical length. `from` and `to` are
+whitespace-separated hex bytes; a `0x` prefix per token is accepted. `expected`
+is the exact number of non-overlapping matches: a different count leaves the
+file untouched and reports the op as skipped, so build-specific alternates can
+coexist. Intended for native-code patches where no text or resource op applies.
+
+| field      | required | meaning |
+|------------|----------|---------|
+| `from`     | yes      | source bytes as hex; must be non-empty |
+| `to`       | yes      | replacement bytes; same length as `from` |
+| `expected` | no       | exact non-overlapping match count (default `1`) |
+
 ### `ota_cert`
 
 Replace an `otacerts.zip` with a same-size bundle that trusts only your OTA

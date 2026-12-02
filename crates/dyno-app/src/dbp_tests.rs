@@ -791,6 +791,76 @@ to = "ro.product.countrycode=US\n##\n"
 }
 
 #[test]
+fn parse_binary_replace_op() {
+    let doc: DbpDocument = toml::from_str(
+        r#"
+name = "t"
+[[op]]
+kind = "binary_replace"
+partition = "system"
+file = "system/lib64/x.so"
+from = "e9 3f 40 f9 48 00 80 52 28 01 00 b9"
+to = "e9 3f 40 f9 48 00 80 52 1f 20 03 d5"
+expected = 2
+"#,
+    )
+    .unwrap();
+    match &doc.ops[0] {
+        DbpOp::BinaryReplace {
+            partition,
+            file,
+            from,
+            to,
+            expected,
+        } => {
+            assert_eq!(partition, "system");
+            assert_eq!(file, "system/lib64/x.so");
+            assert_eq!(from, "e9 3f 40 f9 48 00 80 52 28 01 00 b9");
+            assert_eq!(to, "e9 3f 40 f9 48 00 80 52 1f 20 03 d5");
+            assert_eq!(*expected, 2);
+        }
+        other => panic!("unexpected op: {other:?}"),
+    }
+}
+
+#[test]
+fn binary_replace_rejects_bad_shapes() {
+    for (from, to, expected, message) in [
+        ("aa bb", "cc", 1, "identical byte length"),
+        ("a", "aa", 1, "even-length"),
+        ("zz", "yy", 1, "non-hex"),
+        ("aa", "bb", 0, "at least 1"),
+    ] {
+        let body = format!(
+            r#"
+name = "t"
+[[op]]
+kind = "binary_replace"
+partition = "system"
+file = "system/lib64/x.so"
+from = "{from}"
+to = "{to}"
+expected = {expected}
+"#
+        );
+        let f = write_temp_dbp(&body);
+        let err = load_dbp(f.path()).unwrap_err().to_string();
+        assert!(err.contains(message), "got: {err}");
+    }
+}
+
+#[test]
+fn binary_replace_requires_the_expected_count() {
+    let mut bytes = b"xx\x41\x42yy\x41\x42zz".to_vec();
+    assert!(apply_binary_replace(&mut bytes, "41 42", "43 44", 2).unwrap());
+    assert_eq!(bytes, b"xx\x43\x44yy\x43\x44zz");
+
+    let mut untouched = b"xx\x41\x42yy".to_vec();
+    assert!(!apply_binary_replace(&mut untouched, "41 42", "43 44", 2).unwrap());
+    assert_eq!(untouched, b"xx\x41\x42yy");
+}
+
+#[test]
 fn text_replace_rewrites_first_match_only() {
     let mut bytes =
         b"a=1\nro.config.zui.education=true\nb=2\nro.config.zui.education=true\n".to_vec();
@@ -8374,6 +8444,12 @@ fn audit_apply_op(buf: &mut [u8], op: &DbpOp) -> Result<bool> {
     if let DbpOp::TextReplace { from, to, all, .. } = op {
         return Ok(patch_text_replacement(buf, from.as_bytes(), to.as_bytes(), *all) > 0);
     }
+    if let DbpOp::BinaryReplace {
+        from, to, expected, ..
+    } = op
+    {
+        return apply_binary_replace(buf, from, to, *expected);
+    }
     let zip = parse_zip_central_directory(buf)?;
     let dex_ranges: Vec<(usize, usize)> = zip
         .entries
@@ -8458,6 +8534,7 @@ fn audit_op_kind(op: &DbpOp) -> &'static str {
         DbpOp::ResourceBool { .. } => "resource_bool",
         DbpOp::ResourceDimen { .. } => "resource_dimen",
         DbpOp::TextReplace { .. } => "text_replace",
+        DbpOp::BinaryReplace { .. } => "binary_replace",
         DbpOp::OtaCert { .. } => "ota_cert",
         DbpOp::ZipEntryReplace { .. } => "zip_entry_replace",
         DbpOp::LayoutCollapse { .. } => "layout_collapse",
@@ -8531,6 +8608,13 @@ fn audit_op_label(op: &DbpOp) -> String {
             format!("arsc dimen {resource} -> {dp}dp")
         }
         DbpOp::OtaCert { cert, .. } => format!("trust only {cert}"),
+        DbpOp::BinaryReplace {
+            from, to, expected, ..
+        } => format!(
+            "binary {} bytes x{expected} -> {} bytes",
+            from.split_whitespace().count(),
+            to.split_whitespace().count()
+        ),
         DbpOp::TextReplace { from, to, all, .. } => {
             let truncate = |s: &str| {
                 let s = s.replace('\n', "\\n");

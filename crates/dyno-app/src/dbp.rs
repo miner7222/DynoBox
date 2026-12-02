@@ -279,6 +279,19 @@ pub enum DbpOp {
         #[serde(default)]
         all: bool,
     },
+    /// Replace an exact byte sequence inside a regular file with another
+    /// sequence of identical length. `from`/`to` are whitespace-separated
+    /// hex bytes. `expected` is the exact number of non-overlapping matches;
+    /// the op is skipped when the count differs, so build-specific alternates
+    /// can coexist.
+    BinaryReplace {
+        partition: String,
+        file: String,
+        from: String,
+        to: String,
+        #[serde(default = "default_expected_matches")]
+        expected: usize,
+    },
     /// Replace an `otacerts.zip` with one that trusts only `cert` (a PEM or DER
     /// X.509 certificate; a relative path resolves against the `.dbp` file),
     /// rebuilt at the original byte size. update_engine, recovery and the
@@ -482,6 +495,7 @@ impl DbpOp {
             | DbpOp::ResourceBool { partition, .. }
             | DbpOp::ResourceDimen { partition, .. }
             | DbpOp::TextReplace { partition, .. }
+            | DbpOp::BinaryReplace { partition, .. }
             | DbpOp::OtaCert { partition, .. }
             | DbpOp::ZipEntryReplace { partition, .. }
             | DbpOp::LayoutCollapse { partition, .. }
@@ -512,6 +526,7 @@ impl DbpOp {
             | DbpOp::ResourceBool { file, .. }
             | DbpOp::ResourceDimen { file, .. }
             | DbpOp::TextReplace { file, .. }
+            | DbpOp::BinaryReplace { file, .. }
             | DbpOp::OtaCert { file, .. }
             | DbpOp::ZipEntryReplace { file, .. }
             | DbpOp::LayoutCollapse { file, .. }
@@ -532,7 +547,10 @@ impl DbpOp {
 
     /// Ops that rewrite a regular file's bytes rather than an archive entry.
     fn is_raw_file_op(&self) -> bool {
-        matches!(self, DbpOp::TextReplace { .. } | DbpOp::OtaCert { .. })
+        matches!(
+            self,
+            DbpOp::TextReplace { .. } | DbpOp::BinaryReplace { .. } | DbpOp::OtaCert { .. }
+        )
     }
 }
 
@@ -646,6 +664,9 @@ fn validate_op(op: &DbpOp, bail: &dyn Fn(String) -> anyhow::Error) -> Result<()>
         DbpOp::ResourceDimen { resource, dp, .. } => validate_resource_dimen(resource, *dp, bail)?,
         DbpOp::OtaCert { cert, .. } => validate_ota_cert(cert, bail)?,
         DbpOp::TextReplace { from, to, .. } => validate_text_replace(from, to, bail)?,
+        DbpOp::BinaryReplace {
+            from, to, expected, ..
+        } => validate_binary_replace(from, to, *expected, bail)?,
         DbpOp::ZipEntryReplace {
             entries, payload, ..
         } => validate_zip_entry_replace(entries, payload, bail)?,
@@ -797,6 +818,55 @@ fn validate_text_replace(
             from.len(),
             to.len()
         )));
+    }
+    Ok(())
+}
+
+/// Parse whitespace-separated hex bytes. Each token may carry a `0x` prefix
+/// and must contain an even number of hex digits.
+fn parse_hex_bytes(text: &str) -> std::result::Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    for token in text.split_whitespace() {
+        let token = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if token.is_empty() || token.len() % 2 != 0 || !token.is_ascii() {
+            return Err(format!("`{token}` is not an even-length hex byte string"));
+        }
+        for i in (0..token.len()).step_by(2) {
+            let byte = u8::from_str_radix(&token[i..i + 2], 16)
+                .map_err(|_| format!("`{token}` contains a non-hex digit"))?;
+            bytes.push(byte);
+        }
+    }
+    if bytes.is_empty() {
+        return Err("must contain at least one byte".to_string());
+    }
+    Ok(bytes)
+}
+
+/// Validate one `binary_replace` op.
+fn validate_binary_replace(
+    from: &str,
+    to: &str,
+    expected: usize,
+    bail: &dyn Fn(String) -> anyhow::Error,
+) -> Result<()> {
+    let from_bytes =
+        parse_hex_bytes(from).map_err(|e| bail(format!("binary_replace `from`: {e}")))?;
+    let to_bytes = parse_hex_bytes(to).map_err(|e| bail(format!("binary_replace `to`: {e}")))?;
+    if from_bytes.len() != to_bytes.len() {
+        return Err(bail(format!(
+            "binary_replace `from` and `to` must have identical byte length ({} != {})",
+            from_bytes.len(),
+            to_bytes.len()
+        )));
+    }
+    if expected == 0 {
+        return Err(bail(
+            "binary_replace `expected` must be at least 1".to_string(),
+        ));
     }
     Ok(())
 }
@@ -1672,7 +1742,7 @@ pub fn apply_partition_ops<'a>(
             let has_raw_ops = ops.iter().any(|op| op.is_raw_file_op());
             if has_raw_ops && !ops.iter().all(|op| op.is_raw_file_op()) {
                 return Err(anyhow!(
-                    "{file} mixes raw-file ops (text_replace, ota_cert) with archive patch ops; \
+                    "{file} mixes raw-file ops (text_replace, binary_replace, ota_cert) with archive patch ops; \
                      split them into separate files"
                 ));
             }
@@ -1741,6 +1811,10 @@ fn apply_raw_bytes(bytes: &mut Vec<u8>, file: &str, ops: &[&DbpOp]) -> Result<Db
             DbpOp::TextReplace { from, to, all, .. } => {
                 patch_text_replacement(bytes, from.as_bytes(), to.as_bytes(), *all) > 0
             }
+            DbpOp::BinaryReplace {
+                from, to, expected, ..
+            } => apply_binary_replace(bytes, from, to, *expected)
+                .with_context(|| format!("binary_replace on {file}"))?,
             DbpOp::OtaCert { cert, .. } => {
                 replace_otacerts(bytes, Path::new(cert))
                     .with_context(|| format!("ota_cert on {file}"))?;
@@ -1814,6 +1888,36 @@ fn replace_otacerts(bytes: &mut Vec<u8>, cert_path: &Path) -> Result<()> {
 /// unless `all` is set, in which case every non-overlapping match is replaced
 /// (the scan resumes past each replacement, so a `to` that contains `from` is
 /// never re-matched). Returns 0 when nothing matched.
+/// Replace exactly `expected` non-overlapping occurrences of `from` with
+/// `to`. The caller validates the hex and equal lengths; returning `false`
+/// means the match count differed, so the op is reported as skipped.
+fn apply_binary_replace(bytes: &mut [u8], from: &str, to: &str, expected: usize) -> Result<bool> {
+    let from = parse_hex_bytes(from).map_err(anyhow::Error::msg)?;
+    let to = parse_hex_bytes(to).map_err(anyhow::Error::msg)?;
+    if from.len() != to.len() {
+        return Err(anyhow!(
+            "binary_replace patterns must have identical length"
+        ));
+    }
+    let mut positions = Vec::new();
+    let mut start = 0;
+    while start + from.len() <= bytes.len() {
+        let Some(rel) = memmem::find(&bytes[start..], &from) else {
+            break;
+        };
+        let pos = start + rel;
+        positions.push(pos);
+        start = pos + from.len();
+    }
+    if positions.len() != expected {
+        return Ok(false);
+    }
+    for pos in positions {
+        bytes[pos..pos + to.len()].copy_from_slice(&to);
+    }
+    Ok(true)
+}
+
 fn patch_text_replacement(bytes: &mut [u8], from: &[u8], to: &[u8], all: bool) -> usize {
     debug_assert!(!from.is_empty());
     debug_assert_eq!(from.len(), to.len());
@@ -2234,7 +2338,9 @@ fn apply_one_op(dex: &mut [u8], op: &DbpOp) -> Result<bool> {
             *scratch_reg,
         ),
         DbpOp::ResourceBool { .. } | DbpOp::ResourceDimen { .. } => Ok(false),
-        DbpOp::TextReplace { .. } | DbpOp::OtaCert { .. } => Ok(false),
+        DbpOp::TextReplace { .. } | DbpOp::BinaryReplace { .. } | DbpOp::OtaCert { .. } => {
+            Ok(false)
+        }
         // File-level ops: handled against whole-archive bytes in
         // `apply_ops_to_apk`, never against a dex slice.
         DbpOp::ZipEntryReplace { .. } => Ok(false),
