@@ -20,3 +20,13 @@ partition = "vendor"
 file = "bin/init.qti.media.sh"
 from = "        if [ $build_codename -le \"16\" ]; then"
 to = "        if [ \"0\"             -le \"16\" ]; then"
+
+# A newer build moved the same canoe guard to codename 17. The script is otherwise
+# identical, so keep both literals; the build that has neither line skips this
+# op like any other alternate.
+[[op]]
+kind = "text_replace"
+partition = "vendor"
+file = "bin/init.qti.media.sh"
+from = "        if [ $build_codename -le \"17\" ]; then"
+to = "        if [ \"0\"             -le \"17\" ]; then"

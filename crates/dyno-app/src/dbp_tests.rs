@@ -1015,7 +1015,7 @@ fn bundled_dbp_files_inventory() {
     assert_eq!(wj.ops.len(), 1);
     let fw = load_dbp(&patches_dir().join("fix-wuji.dbp")).expect("fix-wuji.dbp");
     assert_eq!(fw.name, "fix-wuji");
-    assert_eq!(fw.ops.len(), 1);
+    assert_eq!(fw.ops.len(), 2);
 }
 
 /// The built-in data SIM is a non-embedded `LOCAL_SIM` on slot 1, so the
@@ -1389,7 +1389,7 @@ fn bundled_unlock_stops_bluetooth_dolby_re_enable() {
 #[test]
 fn bundled_fix_wuji_keeps_netflix_bsp_rev() {
     let fw = load_dbp(&patches_dir().join("fix-wuji.dbp")).expect("fix-wuji.dbp");
-    assert_eq!(fw.ops.len(), 1);
+    assert_eq!(fw.ops.len(), 2);
     match &fw.ops[0] {
         DbpOp::TextReplace {
             partition,
