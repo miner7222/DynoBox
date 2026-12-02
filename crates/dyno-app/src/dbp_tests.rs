@@ -1070,7 +1070,7 @@ fn bundled_dbp_files_inventory() {
     assert_eq!(uc.ops.len(), 89);
     let fc = load_dbp(&patches_dir().join("fix-common.dbp")).expect("fix-common.dbp");
     assert_eq!(fc.name, "fix-common");
-    assert_eq!(fc.ops.len(), 44);
+    assert_eq!(fc.ops.len(), 47);
     let wj = load_dbp(&patches_dir().join("debloat-wuji.dbp")).expect("debloat-wuji.dbp");
     assert_eq!(wj.name, "debloat-wuji");
     assert_eq!(wj.ops.len(), 5);
@@ -1555,6 +1555,42 @@ fn bundled_debloat_hides_night_power_save_row() {
         }
         other => panic!("unexpected night power save row op: {other:?}"),
     }
+}
+
+/// Game Assistant's property literal is renamed in both audio binaries, and
+/// the r_submix HAL reports 4 ms instead of 21 ms for capture.
+#[test]
+fn bundled_fix_keeps_game_audio_fast_and_shortens_submix() {
+    let fc = load_dbp(&patches_dir().join("fix-common.dbp")).expect("fix-common.dbp");
+    let mut renamed = 0;
+    let mut submix = false;
+    for op in &fc.ops {
+        match op {
+            DbpOp::TextReplace { file, from, to, .. } if from == "sys.audio.game_name" => {
+                assert_eq!(to, "sys.audio.game_namE");
+                assert!(
+                    file.ends_with("libaudiopolicymanagerdefault.so")
+                        || file.ends_with("audioserver")
+                );
+                renamed += 1;
+            }
+            DbpOp::BinaryReplace {
+                file,
+                from,
+                to,
+                expected,
+                ..
+            } if file == "lib64/libaudioserviceexampleimpl.so" => {
+                assert_eq!(from, "5f 24 03 d5 a0 02 80 52 c0 03 5f d6");
+                assert_eq!(to, "5f 24 03 d5 80 00 80 52 c0 03 5f d6");
+                assert_eq!(*expected, 1);
+                submix = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(renamed, 2);
+    assert!(submix, "r_submix binary patch missing");
 }
 
 /// The newer build leaves `vendor.media.system.build_codename` empty, so the canoe guard in
