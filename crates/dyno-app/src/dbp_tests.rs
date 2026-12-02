@@ -994,13 +994,13 @@ fn patches_dir() -> std::path::PathBuf {
 fn bundled_dbp_files_inventory() {
     let dc = load_dbp(&patches_dir().join("debloat-common.dbp")).expect("debloat-common.dbp");
     assert_eq!(dc.name, "debloat-common");
-    assert_eq!(dc.ops.len(), 101);
+    assert_eq!(dc.ops.len(), 102);
     let uc = load_dbp(&patches_dir().join("unlock-common.dbp")).expect("unlock-common.dbp");
     assert_eq!(uc.name, "unlock-common");
     assert_eq!(uc.ops.len(), 89);
     let fc = load_dbp(&patches_dir().join("fix-common.dbp")).expect("fix-common.dbp");
     assert_eq!(fc.name, "fix-common");
-    assert_eq!(fc.ops.len(), 42);
+    assert_eq!(fc.ops.len(), 44);
     let wj = load_dbp(&patches_dir().join("debloat-wuji.dbp")).expect("debloat-wuji.dbp");
     assert_eq!(wj.name, "debloat-wuji");
     assert_eq!(wj.ops.len(), 5);
@@ -1430,6 +1430,60 @@ fn bundled_unlock_defaults_long_press_power_to_menu() {
             assert!(replacements[0].to.ends_with("12 12"));
         }
         other => panic!("unexpected Settings power default op: {other:?}"),
+    }
+}
+
+/// The night power save's two restriction halves are neutralized: the
+/// NIGHT_MODE broadcast and the smart/deep network pass. The Wi-Fi-only guard
+/// is no longer used.
+#[test]
+fn bundled_fix_disables_night_power_save() {
+    let fc = load_dbp(&patches_dir().join("fix-common.dbp")).expect("fix-common.dbp");
+    for (method, proto) in [
+        ("setBasicRestriction", "(Z)V"),
+        ("doMoreRestrictions", "()V"),
+    ] {
+        let op = fc
+            .ops
+            .iter()
+            .find(|op| {
+                matches!(
+                    op,
+                    DbpOp::MethodNop { class, method: m, .. }
+                        if class == "Lcom/zui/server/power/ZuiNightPowerSave;" && m == method
+                )
+            })
+            .unwrap_or_else(|| panic!("night power save {method} no-op"));
+        match op {
+            DbpOp::MethodNop { proto: p, .. } => assert_eq!(p, proto),
+            other => panic!("unexpected night power save op: {other:?}"),
+        }
+    }
+}
+
+/// The neutralized night pass also hides its Developer options row, so the
+/// two switches cannot restore the alarm/job or network restrictions.
+#[test]
+fn bundled_debloat_hides_night_power_save_row() {
+    let dc = load_dbp(&patches_dir().join("debloat-common.dbp")).expect("debloat-common.dbp");
+    let op = dc
+        .ops
+        .iter()
+        .find(|op| {
+            matches!(
+                op,
+                DbpOp::MethodConstInt { class, method, .. }
+                    if class == "Lcom/android/settings/development/NightPowerSavePreferenceController;"
+                        && method == "getAvailabilityStatus"
+            )
+        })
+        .expect("night power save row hide");
+    match op {
+        DbpOp::MethodConstInt { proto, value, .. } => {
+            assert_eq!(proto, "()I");
+            assert_eq!(*value, 3);
+        }
+        other => panic!("unexpected night power save row op: {other:?}"),
     }
 }
 

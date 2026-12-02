@@ -1914,3 +1914,15 @@ ty = "Landroidx/preference/Preference;"
 from = "6e 20 ${pref_set_summary:u16} 10 00 54 55 ${meeting_pref:u16}"
 to = "00 00 00 00 00 00 54 55 ${meeting_pref:u16}"
 expected = 1
+
+# The night power save is neutralized in fix-common. Hide its Developer
+# options row as well, so the two switches cannot be used to turn the
+# alarm/job or network pass back on.
+[[op]]
+kind = "method_const_int"
+partition = "system"
+file = "system/priv-app/ZuiSettings/ZuiSettings.apk"
+class = "Lcom/android/settings/development/NightPowerSavePreferenceController;"
+method = "getAvailabilityStatus"
+proto = "()I"
+value = 3
