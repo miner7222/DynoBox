@@ -903,7 +903,7 @@ mod tests {
         use dynobox_payload::payload::proto::Extent;
 
         let block = 4096u64;
-        // vendor_dlkm from the A17 build5 payload that failed to apply: its
+        // vendor_dlkm from the newer build's payload that failed to apply: its
         // REPLACE_XZ operations carry 20,974,944 bytes of XZ data but cover
         // 116,355,072 bytes of destination.
         let ops = vec![InstallOperation {
@@ -955,7 +955,7 @@ mod tests {
             }],
             ..Default::default()
         }];
-        // dataext in the A17 payload is mostly ZERO; its COW footprint is
+        // dataext in the newer payload is mostly ZERO; its COW footprint is
         // headers only, not the 512 MiB partition size.
         assert_eq!(estimate_cow_size(&ops, block), 131_072 * 32 + (4 << 20));
         assert_eq!(estimate_cow_size(&ops, 0), 4 << 20);

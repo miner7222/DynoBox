@@ -1212,7 +1212,7 @@ fn bundled_fix_common_systemui_provider_repairs() {
     }
 }
 
-/// A17's "Built-in Data SIM Card" OOBE page only advances through the TianXi
+/// The newer build's "Built-in Data SIM Card" OOBE page only advances through the TianXi
 /// handoff, which needs `com.lenovo.xiaotian.trigger`; debloated builds dead-end
 /// on it. The gate is pinned off at the one call site so SystemNavigationActivity
 /// takes its TianXi-or-complete fallback and the page is skipped.
@@ -1314,7 +1314,7 @@ fn bundled_debloat_blocks_builtin_sim_as_default_data() {
     }
 }
 
-/// A17 moved the Bluetooth disconnect write out of `AudioHandler.handleMessage`
+/// The newer build moved the Bluetooth disconnect write out of `AudioHandler.handleMessage`
 /// into `AudioService.handleBluetoothActiveDeviceChanged`, where a null active
 /// device still forces `dlb_dap_state=1` and silently re-enables Dolby. The op
 /// must nop exactly that `putInt` ({v7, v0, v3}); the connect branch passes the
@@ -1382,7 +1382,7 @@ fn bundled_unlock_stops_bluetooth_dolby_re_enable() {
     }
 }
 
-/// A17 leaves `vendor.media.system.build_codename` empty, so the canoe guard in
+/// The newer build leaves `vendor.media.system.build_codename` empty, so the canoe guard in
 /// `/vendor/bin/init.qti.media.sh` aborts and `vendor.netflix.bsp_rev` is never
 /// set; without it Netflix reports L3 even though Widevine is L1. The fix makes
 /// that single guard unconditional with a same-length replacement.
@@ -1492,7 +1492,7 @@ fn bundled_debloat_hides_iot_sim_from_dialer() {
     }
 }
 
-/// A17 seeds the dashboard shortcut strip from AppListUtils.getSelectionForPanel,
+/// The newer build seeds the dashboard shortcut strip from AppListUtils.getSelectionForPanel,
 /// whose PRC default is [WeChat, QQ] even when neither app is installed. Pin the
 /// isRow() read there true so the ROW (empty) default is used instead.
 #[test]
@@ -1529,7 +1529,7 @@ fn bundled_debloat_drops_default_wechat_qq_shortcuts() {
     }
 }
 
-/// A17's keyguard clock date text is formatted from the clock-face pattern
+/// The newer build's keyguard clock date text is formatted from the clock-face pattern
 /// through ICU getInstanceForSkeleton, which drops the literals ("11. 7.
 /// 토요일"). Point getTextPattern at the description pattern so the text goes
 /// through the same skeleton and Korean renders "11월 7일 토요일".
@@ -1570,7 +1570,7 @@ fn bundled_fix_common_lockscreen_date_uses_description_pattern() {
     }
 }
 
-/// A17 ships no theme overlay for `com.zui.mms`, so the theme engine falls back
+/// The newer build ships no theme overlay for `com.zui.mms`, so the theme engine falls back
 /// to disabling whichever overlay is enabled on that target. A preinstalled
 /// translation overlay is an immutable static RRO, `setEnabled` returns false,
 /// and that false cancels the whole theme switch. The replacement keeps the
@@ -3975,7 +3975,7 @@ fn bundled_dbp_files_parse() {
 }
 
 /// Rewire the ZuiHiddenApps null-name NPE to java.util.Objects.equals on
-/// the real services.jar. Set the TB324ZC ZUXOS 2.0.10.223 services.jar via
+/// the real services.jar. Set an older TB324ZC stock services.jar via
 /// `DYNOBOX_HIDDENAPPS_NPE_ZUXOS223_SERVICES_JAR`; optionally
 /// `DYNOBOX_HIDDENAPPS_NPE_ZUXOS223_DEX_OUT` to dump the patched dex for
 /// disassembly.
@@ -4078,7 +4078,7 @@ fn bundled_recents_paths_match_existing_systemui_and_launcher_patches() {
 }
 
 /// Apply the reboot-state voice-interaction recovery to every configured
-/// supported ZUXOS services.jar fixture. Matching `*_DEX_OUT` values
+/// supported stock services.jar fixture. Matching `*_DEX_OUT` values
 /// optionally write the patched DEX entry for disassembly.
 #[test]
 fn bundled_show_power_gesture_recovery_lands_on_real_services_jar() {
@@ -4482,7 +4482,7 @@ fn setupwizard_user_experience_row_lands_on_supported_builds() {
 
 /// Report and assert per-op DEX landing counts for both debloat documents
 /// on each pinned TB322 build. The `.063` fixture is read from its original
-/// system image; `.183` uses the three decoded-system APK paths.
+/// system image; another older release uses the three decoded-system APK paths.
 #[test]
 fn debloat_setupwizard_and_settings_op_counts_on_supported_builds() {
     fn read_system_apk(image: &Path, path: &str) -> Vec<u8> {
@@ -8788,7 +8788,7 @@ fn bundled_fix_common_safecenter_background_kill() {
     }
 }
 
-/// A17 PRC/ROW gate flips from `a17_prc_row_gate_report.md`: the tier-1
+/// Newer-build PRC/ROW gate flips from `a17_prc_row_gate_report.md`: the tier-1
 /// settings/tile gates plus the adopted tier-2 items (taskbar search bar,
 /// Lab focus mode, standby power optimization). Every op is a per-call-site
 /// pin; no region property is rewritten.

@@ -91,7 +91,7 @@ ro.product.model=PLK110
   `persist.sys.config.model_cust` is `1`; any other value returns the real
   factory token, which is what the developer-options "device compatibility
   test mode" toggle writes (`patches/unlock-wuji.dbp` surfaces the row).
-  No prop file defines that token on A17, and `android.os.SystemProperties`
+  No prop file defines that token on the newer build, and `android.os.SystemProperties`
   resolves a key with `__system_property_find` before it reads a value, so the
   library interposes `__system_property_find` as well and reports a synthetic
   `prop_info` for the token. Interposing only the read functions never fires

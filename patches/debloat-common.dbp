@@ -523,7 +523,7 @@ proto = "(Landroid/os/Bundle;)V"
 super_class = "Lcom/lenovo/lsf/lenovoid/ui/BaseWizardActivity;"
 action = "com.zui.setupwizard.action.CLOUD_SKIP"
 
-# A17 inserted a "Built-in Data SIM Card" OOBE page (BuiltinSimCardActivity)
+# The newer build inserted a "Built-in Data SIM Card" OOBE page (BuiltinSimCardActivity)
 # that LightActivity starts unconditionally. Its only forward path is
 # goTianxiPage(), which requires com.lenovo.xiaotian.trigger plus DSP voice
 # wakeup; on a debloated build the page's Next button does nothing and the
@@ -599,7 +599,7 @@ class = "Lcom/ted/number/TedServiceHelper;"
 method = "bindService"
 proto = "()V"
 
-# A17 registers the built-in data SIM (slot 1, carrier "No service") as a
+# The newer build registers the built-in data SIM (slot 1, carrier "No service") as a
 # subscription even though it is never activated, and
 # persist.radio.uim.remote.slot is empty, so PhoneUtils.getRemoteSlot()
 # returns -1 and the existing "remote slot" filter never fires: the Messages
@@ -861,7 +861,7 @@ target_method = "isBusinessProject"
 proto = "(Landroid/content/Context;)Z"
 value = true
 
-# A17 builds the in-game dashboard's shortcut strip from third-party app
+# The newer build constructs the in-game dashboard's shortcut strip from third-party app
 # shortcuts, not from the feature list: FloatingMainViewNew/Right call
 # AppListUtils.getSelectionForPanel(), which seeds the PRC default with
 # "com.tencent.mm" and "com.tencent.mobileqq" even when neither app is
@@ -1686,11 +1686,11 @@ proto = "(Landroid/content/Context;)Z"
 value = false
 
 # ===========================================================================
-# ZUXOS 2.5.10.068 (Android 17 / TB324ZC) alternates.
-# A17 moved the ZUI launcher utilities into com.zui.launcher.UtilitiesZux,
+# Newer-build alternates.
+# The newer build moved the ZUI launcher utilities into com.zui.launcher.UtilitiesZux,
 # renamed the launcher-settings handlers and the freeform/contacts helpers,
 # and changed several register allocations. Each alternate below matches one
-# A17 shape only; the original ops stay for the 165/187/223/A16 builds.
+# Newer shape only; the original ops stay for the older builds.
 # ===========================================================================
 
 [[op]]
@@ -1722,9 +1722,9 @@ target_method = "isCloudFolderOnLine"
 proto = "(Landroid/content/Context;)Z"
 value = false
 
-# A17 renamed the contacts helper method to e()V, but A16 also has an
+# The newer build renamed the contacts helper method to e()V, but the older build also has an
 # unrelated e()V. Gate the patch on the Ted service literal so it only
-# rewrites the A17 body (A16 keeps using the original f()V op above).
+# rewrites the newer body (the older build keeps using the original f()V op above).
 [[op]]
 kind = "method_code_patch"
 partition = "system"
@@ -1760,7 +1760,7 @@ target_class = "Lcom/android/systemui/utils/XSystemUtil;"
 target_method = "isDevicePrc"
 value = false
 
-# A17 keys the WUJI profile list with const/16 array indexes; the only
+# The newer build keys the WUJI profile list with const/16 array indexes; the only
 # key_we_chat entry left sits at aput index v40.
 [[op]]
 kind = "method_code_patch"
@@ -1785,7 +1785,7 @@ from = "1a 02 ${key_we_chat:u16} 4d 02 03 28"
 to = "1a 02 ${key_floating_info:u16} 4d 02 03 28"
 expected = 1
 
-# A17 kept the same bind block but moved the pool indexes and the receiver
+# The newer build kept the same bind block but moved the pool indexes and the receiver
 # register; symbolize every reference instead of pinning indexes.
 [[op]]
 kind = "method_code_patch"
@@ -1842,7 +1842,7 @@ from = "6e 20 ${set_listener:u16} 12 00 6e 10 ${get_context:u16} 01 00 0c 00 71 
 to = "6e 10 ${get_parent:u16} 02 00 0c 00 6e 20 ${remove_preference:u16} 20 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
 expected = 1
 
-# A17 holds the two VPN-row booleans in v0 (the enabled branch) and leaves
+# The newer build holds the two VPN-row booleans in v0 (the enabled branch) and leaves
 # v2 at zero in both branches; disable the rows by passing v2 instead.
 [[op]]
 kind = "method_code_patch"
@@ -1884,7 +1884,7 @@ from = "6e 20 ${pref_set_summary:u16} 35 00"
 to = "00 00 00 00 00 00"
 expected = 1
 
-# A17's updateState has no `setSummary {v1, #0}` call for the game row; the
+# The newer build's updateState has no `setSummary {v1, #0}` call for the game row; the
 # remaining summary write uses a resource id at 008c. Nop it as well, but keep
 # the following mMeetingAcclerationPreference lookup so the sequence stays
 # unique to this late branch.

@@ -3,7 +3,7 @@ description = "Wuji-only fixes: keep the Netflix Widevine L1 BSP revision set on
 
 # /vendor/bin/init.qti.media.sh decides the Netflix BSP revision from the
 # platform name plus `vendor.media.system.build_codename`. That vendor property
-# is empty on A17 (the rc that copies ro.build.version.release_or_codename into
+# is empty on the newer build (the rc that copies ro.build.version.release_or_codename into
 # it does not land), so the numeric test aborts and the canoe branch never runs
 # `setprop vendor.netflix.bsp_rev`. The prop stays empty even though Widevine
 # reports L1 (sys.lenovo.widevine_security_level=L1), and Netflix falls back to

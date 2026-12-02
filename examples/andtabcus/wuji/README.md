@@ -8,7 +8,7 @@ ANDTABCUS MOD is a custom firmware for one purpose: **comfortable use outside
 China**, with no root and no modules. It patches ZUXOS to work well as-is, plus
 fixes for a few issues the vendor has left unaddressed.
 
-Based on **ZUXOS 2.5 (Android 17)**.
+Based on a **stock ZUI/ZUXOS build**.
 
 ## What's changed
 

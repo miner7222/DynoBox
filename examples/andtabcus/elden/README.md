@@ -12,7 +12,7 @@ unaddressed.
 
 ## Features
 
-- Based on ZUXOS 1.5
+- Based on a stock ZUI/ZUXOS build
 - ABL replaced and firmware re-signed with `testkey_rsa4096`
 - Passes all Play Integrity checks
 - Most China-only apps and services removed

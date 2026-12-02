@@ -877,7 +877,7 @@ file = "system/framework/framework-res.apk"
 permission = "zui.permission.WRITE_THEMES"
 protection_level = 0
 # ===========================================================================
-# ZUXOS 2.5.10.068 (Android 17 / TB324ZC) alternates.
+# Newer-build alternates.
 # ===========================================================================
 
 [[op]]
@@ -889,7 +889,7 @@ target_class = "Lcom/android/systemui/utils/XSystemUtil;"
 target_method = "isDeviceRow"
 value = true
 
-# A17 now restores the Dolby choice from recordDolbySwitchStatusWidthHeadSet
+# The newer build now restores the Dolby choice from recordDolbySwitchStatusWidthHeadSet
 # on connect but still writes 0 on disconnect, so nop the disconnect write.
 # Register shape: move-result-object v0 / putInt {v0, v4, v3}.
 [[op]]
@@ -912,7 +912,7 @@ from = "0c 00 71 30 ${put_int:u16} 40 03"
 to = "0c 00 00 00 00 00 00 00"
 expected = 1
 
-# A17 also moved the Bluetooth write out of AudioHandler.handleMessage: the
+# The newer build also moved the Bluetooth write out of AudioHandler.handleMessage: the
 # ZuiAudioWhitelist block now lives in AudioService.handleBluetoothActiveDeviceChanged
 # and forces dlb_dap_state=1 whenever the active device becomes null (BT
 # disconnect), so removing a headset silently re-enables Dolby after the user
@@ -940,7 +940,7 @@ to = "00 00 00 00 00 00"
 expected = 1
 
 # The "voice_interaction_service" literal outgrew the 16-bit string pool on
-# A17 (const-string/jumbo), so swap the u32 operand instead.
+# the newer build (const-string/jumbo), so swap the u32 operand instead.
 [[op]]
 kind = "method_code_patch"
 partition = "system"
@@ -964,12 +964,12 @@ from = "1b 01 ${voice_interaction_service:u32}"
 to = "1b 01 ${assistant:u32}"
 expected = 1
 
-# A17 renamed the obfuscated launcher-settings handlers: L/M/N -> H/I/J.
+# The newer build renamed the obfuscated launcher-settings handlers: L/M/N -> H/I/J.
 # isCommercialProject also moved to FeatureFlagsExt (the TaskbarUtilities
-# helper is gone from this call site). A17 also inverted both gate
+# helper is gone from this call site). The newer build also inverted both gate
 # polarities: H removes the auto-reorder row when isCommercialProject is
 # false, and I removes the blue-point row when hasBluePointFunction is true.
-# Pin them to true/false respectively (opposite of the A16 L/M ops).
+# Pin them to true/false respectively (opposite of the older L/M ops).
 [[op]]
 kind = "invoke_const_bool"
 partition = "system"
@@ -992,7 +992,7 @@ target_method = "hasBluePointFunction"
 proto = "(Landroid/content/Context;)Z"
 value = false
 
-# A17 keeps the getNextMode bodies but moves the HID result to v3.
+# The newer build keeps the getNextMode bodies but moves the HID result to v3.
 [[op]]
 kind = "method_code_patch"
 partition = "system"
@@ -1033,9 +1033,9 @@ from = "70 10 ${is_hid_connected:u16} 03 00 0a 03 38 03 0b 00"
 to = "70 10 ${is_hid_connected:u16} 03 00 0a 03 00 00 00 00"
 expected = 1
 
-# A17 dropped the OneTimeInitializer comment block that the A16 op consumed.
+# The newer build dropped the OneTimeInitializer comment block that the older op consumed.
 # Insert CONTEXTUAL_SEARCH + GEMINI_EXPERIENCE by consuming two comments that
-# only exist in the A17 file (MOJITOX notes), keeping the file size unchanged.
+# only exist in the newer file (MOJITOX notes), keeping the file size unchanged.
 [[op]]
 kind = "text_replace"
 partition = "product"
@@ -1050,8 +1050,8 @@ file = "etc/sysconfig/google.xml"
 from = "<!-- <allow-association target=\"com.google.android.as.oss\" allowed=\"com.google.android.odad\" /> -->"
 to = "<feature name=\"com.google.android.feature.GEMINI_EXPERIENCE\" />\n    <!--                        -->"
 
-# --- A17 PRC/ROW gate flips ------------------------------------------------
-# The A17 gate survey (a17_prc_row_gate_report.md) found settings and tiles
+# --- Newer-build PRC/ROW gate flips ------------------------------------------------
+# The newer gate survey (a17_prc_row_gate_report.md) found settings and tiles
 # that the PRC build hides behind a region predicate even though the feature
 # itself is present. All of these are per-call-site pins; no global region
 # property is touched.
@@ -1203,7 +1203,7 @@ method = "isFocusModeEnable"
 proto = "()Z"
 value = true
 
-# Standby power optimization: ZuiNightPowerSave is already true in the A17
+# Standby power optimization: ZuiNightPowerSave is already true in the newer
 # LGSI set and the build is consumer, so only the isPrc term blocks it.
 # Pin that one read; the commercial and LGSI checks stay intact.
 [[op]]
@@ -1217,7 +1217,7 @@ target_method = "isPrcVersion"
 proto = "()Z"
 value = false
 
-# The A17 GPP list still ships the Qualcomm placeholder entry and does not
+# The newer GPP list still ships the Qualcomm placeholder entry and does not
 # carry the global builds of Wild Rift and Teamfight Tactics, even though the
 # CN clients (com.tencent.lolm / com.tencent.jkchess) are listed. GPP entries
 # live one per line and the patcher is size-preserving, so use the dead

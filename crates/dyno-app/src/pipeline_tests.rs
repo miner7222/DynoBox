@@ -211,7 +211,7 @@ fn resplits_dense_payload_image_into_vendor_fragments() {
 }
 
 /// A release can grow a split partition's data past the vendor chunk ranges
-/// (`dataext` gained AI-model bytes outside the 165 layout). The chunk slots
+/// (`dataext` gained AI-model bytes outside the older layout). The chunk slots
 /// must then be re-tiled across the whole partition: the device still holds the
 /// previous release's bytes where the new image is zero, and those stale bytes
 /// would break the partition's dm-verity root.

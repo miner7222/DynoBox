@@ -941,7 +941,7 @@ from = "71 20 ${get_instance_for_skeleton:u16} 10 00 0c 00 38 00 11 00"
 to = "22 02 ${icu_sdf:u16} 70 30 ${icu_sdf_init:u16} 02 01 07 20"
 expected = 1
 
-# The A17 keyguard clock renders its date text through DigitalDateFormatter,
+# The newer keyguard clock renders its date text through DigitalDateFormatter,
 # which passes the clock-face pattern (e.g. "EEE, MMM d") to ICU
 # getInstanceForSkeleton. Skeleton normalization drops the literals, so Korean
 # shows "11. 7. 토요일" even though the accessibility text built from
@@ -1107,10 +1107,10 @@ to = "12 04 0f 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 expected = 1
 
 # ===========================================================================
-# ZUXOS 2.5.10.068 (Android 17 / TB324ZC) alternates.
+# Newer-build alternates.
 # ===========================================================================
 
-# A17 dropped android.support.v7.preference. The findPreference() results are
+# The newer build dropped android.support.v7.preference. The findPreference() results are
 # still zui SwitchPreference instances while removePreference() now takes an
 # androidx Preference, so retarget the two casts to the androidx base class.
 [[op]]
@@ -1178,7 +1178,7 @@ from = "6e 20 ${get_string:u16} 07 00 0c 08 6e 20 ${find_preference:u16} 87 00 0
 to = "6e 20 ${get_string:u16} 07 00 0c 08 6e 20 ${find_preference:u16} 87 00 0c 08 1f 08 ${switch_preference:u16} 00 00 00 00 00 00"
 expected = 1
 
-# A17 renamed FloatService.initSideBarView/setNoMoveAnim to y1/x2. The
+# The newer build renamed FloatService.initSideBarView/setNoMoveAnim to y1/x2. The
 # instruction bytes are unchanged, so only the method name moves.
 [[op]]
 kind = "method_code_patch"
@@ -1250,7 +1250,7 @@ from = "6e 20 ${get_int:u16} 40 00 0a 00"
 to = "14 00 48 00 00 20 00 00"
 expected = 1
 
-# A17 allocates the throw tail in v2/v0/v3; rewrite the same tail to
+# The newer build allocates the throw tail in v2/v0/v3; rewrite the same tail to
 # const/4 v3, #0; return v3 (42 bytes, nop padded).
 [[op]]
 kind = "method_code_patch"
@@ -1308,10 +1308,10 @@ from = "22 02 ${runtime_exception:u16} 22 00 ${string_builder:u16} 1a 01 ${unkno
 to = "12 03 0f 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
 expected = 1
 
-# A17 rebuild of the AOD date-localization op. The method grew 960 -> 1004
+# Newer rebuild of the AOD date-localization op. The method grew 960 -> 1004
 # code units and uses v0=this, v10=Calendar, v12=day, v1=month string,
 # v2=day int, v4/v8=Outline prefixes, v6=scratch. The primary path now reads
-# keyguard_widget_format_date_ex (A17 id 0x7f140812), and the compacted
+# keyguard_widget_format_date_ex (newer id 0x7f140812), and the compacted
 # fallback moves +3 units, so the four branches into it shift by +3.
 [[op]]
 kind = "method_code_patch"
@@ -1450,7 +1450,7 @@ expected = 1
 # kills FGS such as music players or AdGuard. ROW builds only call
 # ActivityManager.killBackgroundProcesses(), so FGS survives at adj 200.
 #
-# A17 routes every ForceStopTask kill path through m() ("region contains
+# The newer build routes every ForceStopTask kill path through m() ("region contains
 # ROW") / o() (!m): syncRemoveAppProcess, h(), r(), t() and the async
 # ForceStopTask$b path. Force m() to true so o() is false everywhere and the
 # force-kill branches become unreachable.
@@ -1463,12 +1463,12 @@ method = "m"
 proto = "()Z"
 value = true
 
-# A16 has no local region helper in ForceStopTask; its kill methods read the
+# The older build has no local region helper in ForceStopTask; its kill methods read the
 # ActivityManagerWrapper.IS_PRC static directly. Patch each read inside
 # ForceStopTask only (bound to a specific method prototype) to a constant
 # false, which selects the existing killBackgroundProcesses branch.
-# The same four method prototypes do not exist on A17, so these ops skip
-# there, and the A17 m() op skips on A16.
+# The same four method prototypes do not exist on the newer build, so these ops skip
+# there, and the newer m() op skips on the older build.
 [[op]]
 kind = "method_code_patch"
 partition = "system"
@@ -1670,7 +1670,7 @@ to = "12 00 28 18 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
 expected = 1
 
 # The theme engine enables one overlay per multitheme app (safecenter, clock,
-# calendar, mms). A17 ships no theme overlay for com.zui.mms, so the lookup
+# calendar, mms). The newer build ships no theme overlay for com.zui.mms, so the lookup
 # fails and the code falls back to disabling whichever overlay is enabled on
 # that target. A preinstalled static RRO (a translation overlay) is immutable,
 # setEnabled returns false, and that false cancels the whole theme switch, so
