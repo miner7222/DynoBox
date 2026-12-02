@@ -444,6 +444,141 @@ target_method = "getDsOn"
 proto = "()Z"
 value = true
 
+# Game Assistant's Dolby item writes dlb_dap_state and dolby_switch on game
+# enter and exit, which reintroduces Dolby after the user turned it off. Read
+# the real switch state for the tile, nop both write blocks on enter, and nop
+# the release write. Manual tile clicks still go through openDolby/onClick.
+[[op]]
+kind = "method_code_patch"
+partition = "system"
+file = "system/priv-app/ZuiGameHelper/ZuiGameHelper.apk"
+class = "Lcom/zui/game/service/sys/item/ItemDolbySoundEnhancement;"
+method = "initFromSavedState"
+proto = "(Landroid/content/Context;Ljava/lang/String;)I"
+
+[[op.symbol]]
+name = "game_dolby_state"
+kind = "string"
+value = "game_dolby_state"
+
+[[op.symbol]]
+name = "get_system_int"
+kind = "method"
+class = "Lcom/zui/util/SettingsValueUtilKt;"
+method = "getSystemInt"
+proto = "(Ljava/lang/String;Landroid/content/Context;I)I"
+
+[[op.symbol]]
+name = "is_dolby_switch_on"
+kind = "method"
+class = "Lcom/zui/util/SettingsValueUtilKt;"
+method = "isDolbySwitchOn"
+proto = "(Landroid/content/Context;)Z"
+
+[[op.symbol]]
+name = "get_cr"
+kind = "method"
+class = "Landroid/content/Context;"
+method = "getContentResolver"
+proto = "()Landroid/content/ContentResolver;"
+
+[[op.symbol]]
+name = "put_int"
+kind = "method"
+class = "Landroid/provider/Settings$Global;"
+method = "putInt"
+proto = "(Landroid/content/ContentResolver;Ljava/lang/String;I)Z"
+
+[[op.symbol]]
+name = "get_am"
+kind = "method"
+class = "Lcom/zui/game/service/sys/item/ItemDolbySoundEnhancement;"
+method = "getAudioManager"
+proto = "(Landroid/content/Context;)Landroid/media/AudioManager;"
+
+[[op.symbol]]
+name = "dolby_true"
+kind = "string"
+value = "dolby_switch=true"
+
+[[op.symbol]]
+name = "dolby_false"
+kind = "string"
+value = "dolby_switch=false"
+
+[[op.symbol]]
+name = "set_params"
+kind = "method"
+class = "Landroid/media/AudioManager;"
+method = "setParameters"
+proto = "(Ljava/lang/String;)V"
+
+[[op.symbol]]
+name = "am_util_inst"
+kind = "field"
+class = "Lcom/zui/game/service/util/AudioManagerUtil;"
+field = "INSTANCE"
+ty = "Lcom/zui/game/service/util/AudioManagerUtil;"
+
+[[op.symbol]]
+name = "set_audio_params"
+kind = "method"
+class = "Lcom/zui/game/service/util/AudioManagerUtil;"
+method = "setAudioParams"
+proto = "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Z)V"
+
+[[op.replacement]]
+from = "1a 00 ${game_dolby_state:u16} 12 11 71 30 ${get_system_int:u16} 70 01 0a 00"
+to = "71 10 ${is_dolby_switch_on:u16} 07 00 0a 00 12 11 00 00 00 00"
+expected = 1
+
+[[op.replacement]]
+from = """
+6e 10 ${get_cr:u16} 07 00 0c 00 71 30 ${put_int:u16} 50 01
+70 20 ${get_am:u16} 76 00 0c 00 1a 02 ${dolby_true:u16} 6e 20 ${set_params:u16} 20 00
+62 00 ${am_util_inst:u16} 6e 51 ${set_audio_params:u16} 70 48 28 19
+"""
+to = """
+28 2e 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00
+"""
+expected = 1
+
+[[op.replacement]]
+from = """
+6e 10 ${get_cr:u16} 07 00 0c 00 71 30 ${put_int:u16} 50 02
+70 20 ${get_am:u16} 76 00 0c 00 1a 03 ${dolby_false:u16} 6e 20 ${set_params:u16} 30 00
+62 00 ${am_util_inst:u16} 6e 52 ${set_audio_params:u16} 70 48
+"""
+to = """
+28 15 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+00 00 00 00 00 00 00 00 00 00
+"""
+expected = 1
+
+# Do not force dlb_dap_state=1 (or 0) when the game item is released.
+[[op]]
+kind = "method_code_patch"
+partition = "system"
+file = "system/priv-app/ZuiGameHelper/ZuiGameHelper.apk"
+class = "Lcom/zui/game/service/sys/item/ItemDolbySoundEnhancement$release$1$1;"
+method = "invokeSuspend"
+proto = "(Ljava/lang/Object;)Ljava/lang/Object;"
+
+[[op.symbol]]
+name = "is_headset_connected"
+kind = "method"
+class = "Lcom/zui/util/SettingsValueUtilKt;"
+method = "isHeadsetConnected"
+proto = "(Landroid/content/Context;)Z"
+
+[[op.replacement]]
+from = "0c 02 38 02 29 00 71 10 ${is_headset_connected:u16} 02 00"
+to = "0c 02 28 29 00 00 71 10 ${is_headset_connected:u16} 02 00"
+expected = 1
+
 [[op]]
 kind = "text_replace"
 partition = "system"
