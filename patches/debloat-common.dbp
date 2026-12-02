@@ -922,6 +922,34 @@ from = "1a 1a ${key_qq:u16} 4d 1a 08 0f"
 to = "1a 1a ${key_floating_info:u16} 4d 1a 08 0f"
 expected = 1
 
+# A newer build rebuilt the WUJI key list: the QQ entry is gone and the remaining
+# WeChat literal is loaded into v2 (const-string, not the v10 shape above), so
+# the two-replacement op no longer matches any site and skips as a whole.
+# Repoint just that literal; builds with the previous shape never see a `1a 02`
+# const-string for this key and skip this alternate.
+[[op]]
+kind = "method_code_patch"
+partition = "system"
+file = "system/priv-app/ZuiGameHelper/ZuiGameHelper.apk"
+class = "Lcom/zui/game/service/FeaturesBaseOnRomKt;"
+method = "<clinit>"
+proto = "()V"
+
+[[op.symbol]]
+name = "key_we_chat"
+kind = "string"
+value = "key_we_chat"
+
+[[op.symbol]]
+name = "key_floating_info"
+kind = "string"
+value = "key_floating_info"
+
+[[op.replacement]]
+from = "1a 02 ${key_we_chat:u16}"
+to = "1a 02 ${key_floating_info:u16}"
+expected = 1
+
 # The status bar draws one mobile icon per subscription from SystemUI's
 # Android-16 mobile pipeline. Its SubscriptionModel carries profileClass, and
 # MobileIconsInteractorImpl drops entries whose profileClass is 1 (the
