@@ -1213,6 +1213,43 @@ from = "6e 20 ${get_int:u16} 40 00 0a 00"
 to = "14 00 48 00 00 20 00 00"
 expected = 1
 
+# A newer build renumbered the two FloatService methods again: the sidebar build
+# is g2 and the private-flag writer is E3. The instruction shapes are
+# unchanged (const/16 v3, #2038 and the v0/v4 getInt tail), so only the method
+# names move. The previous build's y1/x2 ops above skip here, and these skip there.
+[[op]]
+kind = "method_code_patch"
+partition = "system"
+file = "system/priv-app/ZuiFreeformBar/ZuiFreeformBar.apk"
+class = "Lcom/zui/freeform/sidebar/FloatService;"
+method = "g2"
+proto = "()V"
+
+[[op.replacement]]
+from = "13 03 f6 07"
+to = "13 03 d3 07"
+expected = 1
+
+[[op]]
+kind = "method_code_patch"
+partition = "system"
+file = "system/priv-app/ZuiFreeformBar/ZuiFreeformBar.apk"
+class = "Lcom/zui/freeform/sidebar/FloatService;"
+method = "E3"
+proto = "(Landroid/view/WindowManager$LayoutParams;)V"
+
+[[op.symbol]]
+name = "get_int"
+kind = "method"
+class = "Ljava/lang/reflect/Field;"
+method = "getInt"
+proto = "(Ljava/lang/Object;)I"
+
+[[op.replacement]]
+from = "6e 20 ${get_int:u16} 40 00 0a 00"
+to = "14 00 48 00 00 20 00 00"
+expected = 1
+
 # A17 allocates the throw tail in v2/v0/v3; rewrite the same tail to
 # const/4 v3, #0; return v3 (42 bytes, nop padded).
 [[op]]
@@ -1622,8 +1659,13 @@ class = "Lcom/android/systemui/aod/doze/view/LenovoViewClock$15;"
 method = "doInBackground"
 proto = "([Ljava/lang/Object;)Ljava/lang/Object;"
 
+[[op.symbol]]
+name = "step"
+kind = "string"
+value = "step"
+
 [[op.replacement]]
-from = "6e 54 0f 04 12 43 0c 01 1b 02 b3 43 01 00 6e 30 cb 0c 21 00 0a 00 28 0e"
+from = "6e 54 0f 04 12 43 0c 01 1b 02 ${step:u32} 6e 30 cb 0c 21 00 0a 00 28 0e"
 to = "12 00 28 18 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
 expected = 1
 
