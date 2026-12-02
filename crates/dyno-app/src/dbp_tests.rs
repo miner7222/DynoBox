@@ -1067,7 +1067,7 @@ fn bundled_dbp_files_inventory() {
     assert_eq!(dc.ops.len(), 102);
     let uc = load_dbp(&patches_dir().join("unlock-common.dbp")).expect("unlock-common.dbp");
     assert_eq!(uc.name, "unlock-common");
-    assert_eq!(uc.ops.len(), 89);
+    assert_eq!(uc.ops.len(), 91);
     let fc = load_dbp(&patches_dir().join("fix-common.dbp")).expect("fix-common.dbp");
     assert_eq!(fc.name, "fix-common");
     assert_eq!(fc.ops.len(), 46);
@@ -1449,6 +1449,57 @@ fn bundled_unlock_stops_bluetooth_dolby_re_enable() {
             assert!(*value, "the tile must record the choice on the speaker");
         }
         other => panic!("unexpected Dolby record op: {other:?}"),
+    }
+}
+
+/// The Game Assistant Dolby item still wrote dlb_dap_state/dolby_switch on
+/// game enter and release. It now reads the real switch state for the tile and
+/// skips both write blocks, so the user's OFF survives the game session.
+#[test]
+fn bundled_unlock_keeps_dolby_off_through_game_items() {
+    let uc = load_dbp(&patches_dir().join("unlock-common.dbp")).expect("unlock-common.dbp");
+
+    let init = uc
+        .ops
+        .iter()
+        .find(|op| {
+            matches!(
+                op,
+                DbpOp::MethodCodePatch { class, method, .. }
+                    if class == "Lcom/zui/game/service/sys/item/ItemDolbySoundEnhancement;"
+                        && method == "initFromSavedState"
+            )
+        })
+        .expect("game Dolby init op");
+    match init {
+        DbpOp::MethodCodePatch { replacements, .. } => {
+            assert_eq!(replacements.len(), 3);
+            assert_eq!(
+                replacements[0].to,
+                "71 10 ${is_dolby_switch_on:u16} 07 00 0a 00 12 11 00 00 00 00"
+            );
+        }
+        other => panic!("unexpected game Dolby init op: {other:?}"),
+    }
+
+    let release = uc
+        .ops
+        .iter()
+        .find(|op| {
+            matches!(
+                op,
+                DbpOp::MethodCodePatch { class, method, .. }
+                    if class == "Lcom/zui/game/service/sys/item/ItemDolbySoundEnhancement$release$1$1;"
+                        && method == "invokeSuspend"
+            )
+        })
+        .expect("game Dolby release op");
+    match release {
+        DbpOp::MethodCodePatch { replacements, .. } => {
+            assert_eq!(replacements.len(), 1);
+            assert!(replacements[0].to.starts_with("0c 02 28 29 00 00"));
+        }
+        other => panic!("unexpected game Dolby release op: {other:?}"),
     }
 }
 
